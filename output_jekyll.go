@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 type jekyllOutputWriter struct {
@@ -69,13 +68,13 @@ func (w jekyllOutputWriter) writeJekyllPost(bookmark bookmarkData) error {
 	}
 	var buf bytes.Buffer
 	buf.WriteString("---\n")
-	buf.WriteString("archive_id: \"" + bookmark.GetID() + "\"\n")
-	buf.WriteString("title: \"" + strings.ReplaceAll(bookmark.GetTitle(), `"`, `\"`) + "\"\n")
-	buf.WriteString("category: \"" + bookmark.ContainingFolder + "\"\n")
+	buf.WriteString("archive_id: " + yamlString(bookmark.GetID()) + "\n")
+	buf.WriteString("title: " + yamlString(bookmark.GetTitle()) + "\n")
+	buf.WriteString("category: " + yamlString(bookmark.ContainingFolder) + "\n")
 	buf.WriteString("---\n\n")
 	if len(bookmark.FullText) > 0 {
 		buf.WriteString("{% raw %}\n")
-		buf.WriteString(bookmark.FullText)
+		buf.WriteString(escapeLiquidRaw(bookmark.FullText))
 		buf.WriteString("\n")
 		buf.WriteString("{% endraw %}\n")
 	}
