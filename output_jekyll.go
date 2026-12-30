@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
 	"path/filepath"
@@ -60,7 +59,7 @@ func (w jekyllOutputWriter) writeJSONFile(bookmark bookmarkData) error {
 	if err != nil {
 		return err
 	}
-	return ioutil.WriteFile(outputFilePath, data, 0644)
+	return os.WriteFile(outputFilePath, data, 0644)
 }
 
 func (w jekyllOutputWriter) writeJekyllPost(bookmark bookmarkData) error {
@@ -80,7 +79,7 @@ func (w jekyllOutputWriter) writeJekyllPost(bookmark bookmarkData) error {
 		buf.WriteString("\n")
 		buf.WriteString("{% endraw %}\n")
 	}
-	return ioutil.WriteFile(outputFilePath, buf.Bytes(), 0644)
+	return os.WriteFile(outputFilePath, buf.Bytes(), 0644)
 }
 
 func (w jekyllOutputWriter) writeTextFile(bookmark bookmarkData) error {
@@ -92,7 +91,7 @@ func (w jekyllOutputWriter) writeTextFile(bookmark bookmarkData) error {
 	if fileExists(outputFilePath) {
 		return nil
 	}
-	return ioutil.WriteFile(outputFilePath, []byte(bookmark.FullText), 0644)
+	return os.WriteFile(outputFilePath, []byte(bookmark.FullText), 0644)
 }
 
 func (w jekyllOutputWriter) writeHighlightsFile(bookmark bookmarkData) error {
@@ -108,5 +107,5 @@ func (w jekyllOutputWriter) writeHighlightsFile(bookmark bookmarkData) error {
 	if err != nil {
 		return err
 	}
-	return ioutil.WriteFile(outputFilePath, data, 0644)
+	return os.WriteFile(outputFilePath, data, 0644)
 }

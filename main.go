@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"os"
 	"runtime"
@@ -29,7 +28,7 @@ func readPassword(passwordFile string) (string, error) {
 			return "", fmt.Errorf("unable to read password file %q: %v", passwordFile, err)
 		}
 	}
-	data, err := ioutil.ReadAll(f)
+	data, err := io.ReadAll(f)
 	return strings.TrimSpace(string(data)), err
 }
 

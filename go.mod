@@ -1,6 +1,6 @@
 module github.com/parkr/instapaper-archive
 
-go 1.16
+go 1.27
 
 require (
 	github.com/gomodule/oauth1 v0.2.0
