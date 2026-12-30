@@ -31,21 +31,29 @@ func (w jekyllOutputWriter) Preflight() error {
 }
 
 func (w jekyllOutputWriter) Write(bookmark bookmarkData) error {
+	return w.WritePartial(bookmark, true, true)
+}
+
+func (w jekyllOutputWriter) WritePartial(bookmark bookmarkData, textOK, highlightsOK bool) error {
 	if err := w.writeJSONFile(bookmark); err != nil {
 		log.Printf("[%s] error writing JSON: %v", bookmark.GetID(), err)
 		return err
 	}
-	if err := w.writeJekyllPost(bookmark); err != nil {
-		log.Printf("[%s] error writing jekyll post: %v", bookmark.GetID(), err)
-		return err
+	if textOK {
+		if err := w.writeJekyllPost(bookmark); err != nil {
+			log.Printf("[%s] error writing jekyll post: %v", bookmark.GetID(), err)
+			return err
+		}
+		if err := w.writeTextFile(bookmark); err != nil {
+			log.Printf("[%s] error writing text: %v", bookmark.GetID(), err)
+			return err
+		}
 	}
-	if err := w.writeTextFile(bookmark); err != nil {
-		log.Printf("[%s] error writing text: %v", bookmark.GetID(), err)
-		return err
-	}
-	if err := w.writeHighlightsFile(bookmark); err != nil {
-		log.Printf("[%s] error writing highlights: %v", bookmark.GetID(), err)
-		return err
+	if highlightsOK {
+		if err := w.writeHighlightsFile(bookmark); err != nil {
+			log.Printf("[%s] error writing highlights: %v", bookmark.GetID(), err)
+			return err
+		}
 	}
 	return nil
 }

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ochronus/instapaper-go-client/instapaper"
@@ -26,7 +29,7 @@ func (s *stubOutputWriter) Write(d bookmarkData) error {
 	return s.writeErr
 }
 
-func newTestJob(t *testing.T, handler http.HandlerFunc, data *bookmarkData, writer OutputWriter) *InstapaperBookmarkDownloadJob {
+func newTestJobWithServer(t *testing.T, handler http.HandlerFunc, data *bookmarkData, writer OutputWriter) (*InstapaperBookmarkDownloadJob, *httptest.Server) {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +54,56 @@ func newTestJob(t *testing.T, handler http.HandlerFunc, data *bookmarkData, writ
 		HighlightService: &instapaper.HighlightService{Client: *apiClient},
 		BookmarkData:     data,
 		OutputWriter:     writer,
+	}, server
+}
+
+func newTestJob(t *testing.T, handler http.HandlerFunc, data *bookmarkData, writer OutputWriter) *InstapaperBookmarkDownloadJob {
+	t.Helper()
+	job, _ := newTestJobWithServer(t, handler, data, writer)
+	return job
+}
+
+func newTestJekyllWriter(t *testing.T) jekyllOutputWriter {
+	t.Helper()
+	w := jekyllOutputWriter{Directory: t.TempDir()}
+	if err := w.Preflight(); err != nil {
+		t.Fatalf("Preflight() failed: %v", err)
+	}
+	return w
+}
+
+func assertBookmarkFiles(t *testing.T, writer jekyllOutputWriter, data *bookmarkData, wantJSON, wantPost, wantMirror, wantHighlights bool) {
+	t.Helper()
+	files := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{
+			name: "metadata JSON",
+			path: filepath.Join(writer.Directory, "_data", fmt.Sprintf("%s.json", data.GetID())),
+			want: wantJSON,
+		},
+		{
+			name: "jekyll post",
+			path: filepath.Join(writer.Directory, "_posts", fmt.Sprintf("%s-%s.html", data.GetYYYYMMDD(), data.GetID())),
+			want: wantPost,
+		},
+		{
+			name: "mirror text",
+			path: filepath.Join(writer.Directory, "_mirror", fmt.Sprintf("%s.html", data.GetID())),
+			want: wantMirror,
+		},
+		{
+			name: "highlights JSON",
+			path: filepath.Join(writer.Directory, "_data", fmt.Sprintf("%s.highlights.json", data.GetID())),
+			want: wantHighlights,
+		},
+	}
+	for _, f := range files {
+		if got := fileExists(f.path); got != f.want {
+			t.Errorf("%s (%s) exists = %v, want %v", f.name, f.path, got, f.want)
+		}
 	}
 }
 
@@ -189,7 +242,6 @@ func TestInstapaperBookmarkDownloadJob_Process_TransientGetTextError(t *testing.
 					w.WriteHeader(tc.statusCode)
 					_, _ = fmt.Fprint(w, tc.body)
 				case "/bookmarks/1234/highlights":
-					t.Errorf("HighlightService.List should not be called after transient GetText error")
 					w.WriteHeader(http.StatusOK)
 					_, _ = fmt.Fprint(w, "[]")
 				default:
@@ -378,4 +430,180 @@ func TestInstapaperBookmarkDownloadJob_Process_WriteError(t *testing.T) {
 	if writer.writeCalls != 1 {
 		t.Fatalf("Write called %d times, want 1", writer.writeCalls)
 	}
+}
+
+func TestInstapaperBookmarkDownloadJob_Process_JekyllPartialWrites(t *testing.T) {
+	const highlightsJSON = `[{"highlight_id":99,"bookmark_id":1234,"text":"Key quote","note":"My note","time":1700000000,"position":5}]`
+
+	t.Run("transient GetText error writes metadata and highlights only", func(t *testing.T) {
+		data := testAPIBookmarkData()
+		writer := newTestJekyllWriter(t)
+		job := newTestJob(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/bookmarks/get_text":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `[{"type":"error","error_code":1500,"message":"Unexpected service error"}]`)
+			case "/bookmarks/1234/highlights":
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, highlightsJSON)
+			default:
+				t.Errorf("unexpected request path: %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}, data, writer)
+
+		err := job.Process()
+		if err == nil {
+			t.Fatal("Process() returned nil, want error")
+		}
+		var apiErr *instapaper.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode != instapaper.ErrGeneric {
+			t.Fatalf("expected wrapped *instapaper.APIError with code %d, got: %v", instapaper.ErrGeneric, err)
+		}
+		assertBookmarkFiles(t, writer, data, true, false, false, true)
+	})
+
+	t.Run("highlights error writes metadata post and mirror only", func(t *testing.T) {
+		data := testAPIBookmarkData()
+		writer := newTestJekyllWriter(t)
+		job := newTestJob(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/bookmarks/get_text":
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, "<p>Full article text</p>")
+			case "/bookmarks/1234/highlights":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `[{"type":"error","error_code":1040,"message":"Rate-limit exceeded"}]`)
+			default:
+				t.Errorf("unexpected request path: %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}, data, writer)
+
+		err := job.Process()
+		if err == nil {
+			t.Fatal("Process() returned nil, want error")
+		}
+		var apiErr *instapaper.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode != instapaper.ErrRateLimitExceeded {
+			t.Fatalf("expected wrapped *instapaper.APIError with code %d, got: %v", instapaper.ErrRateLimitExceeded, err)
+		}
+		assertBookmarkFiles(t, writer, data, true, true, true, false)
+	})
+
+	t.Run("both GetText and highlights errors write metadata only and join errors", func(t *testing.T) {
+		data := testAPIBookmarkData()
+		writer := newTestJekyllWriter(t)
+		job := newTestJob(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/bookmarks/get_text":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `[{"type":"error","error_code":1500,"message":"Unexpected service error"}]`)
+			case "/bookmarks/1234/highlights":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `[{"type":"error","error_code":1040,"message":"Rate-limit exceeded"}]`)
+			default:
+				t.Errorf("unexpected request path: %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}, data, writer)
+
+		err := job.Process()
+		if err == nil {
+			t.Fatal("Process() returned nil, want joined error")
+		}
+		joined, ok := err.(interface{ Unwrap() []error })
+		if !ok {
+			t.Fatalf("expected joined error implementing Unwrap() []error, got %T: %v", err, err)
+		}
+		if len(joined.Unwrap()) != 2 {
+			t.Fatalf("len(Unwrap()) = %d, want 2 (%v)", len(joined.Unwrap()), err)
+		}
+		if !strings.Contains(err.Error(), "fetching full text") || !strings.Contains(err.Error(), "fetching highlights") {
+			t.Errorf("joined error %q missing expected text and highlights context", err.Error())
+		}
+		assertBookmarkFiles(t, writer, data, true, false, false, false)
+	})
+
+	permanentCases := []struct {
+		name      string
+		errorCode int
+		message   string
+	}{
+		{
+			name:      "permanent ErrTextGen 1550 writes all expected files",
+			errorCode: instapaper.ErrTextGen,
+			message:   "Error generating text version of this URL",
+		},
+		{
+			name:      "permanent ErrDomainNotSupported 1221 writes all expected files",
+			errorCode: instapaper.ErrDomainNotSupported,
+			message:   "Domain has opted out of Instapaper compatibility",
+		},
+	}
+
+	for _, tc := range permanentCases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := testAPIBookmarkData()
+			writer := newTestJekyllWriter(t)
+			job := newTestJob(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/bookmarks/get_text":
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"type":       "error",
+							"error_code": tc.errorCode,
+							"message":    tc.message,
+						},
+					})
+				case "/bookmarks/1234/highlights":
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprint(w, highlightsJSON)
+				default:
+					t.Errorf("unexpected request path: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}, data, writer)
+
+			if err := job.Process(); err != nil {
+				t.Fatalf("Process() returned unexpected error: %v", err)
+			}
+			// Mirror file is only written when FullText is non-empty.
+			assertBookmarkFiles(t, writer, data, true, true, false, true)
+		})
+	}
+}
+
+func TestInstapaperBookmarkDownloadJob_Process_DroppedConnection(t *testing.T) {
+	t.Run("jekyll writer persists metadata only without panicking", func(t *testing.T) {
+		data := testAPIBookmarkData()
+		writer := newTestJekyllWriter(t)
+		job, server := newTestJobWithServer(t, nil, data, writer)
+		server.Close()
+
+		err := job.Process()
+		if err == nil {
+			t.Fatal("Process() returned nil, want error for dropped connection")
+		}
+		if !strings.Contains(err.Error(), "fetching full text") || !strings.Contains(err.Error(), "fetching highlights") {
+			t.Errorf("error %q missing expected context for both fetches", err.Error())
+		}
+		assertBookmarkFiles(t, writer, data, true, false, false, false)
+	})
+
+	t.Run("non-partial writer is not called without panicking", func(t *testing.T) {
+		data := testAPIBookmarkData()
+		writer := &stubOutputWriter{}
+		job, server := newTestJobWithServer(t, nil, data, writer)
+		server.Close()
+
+		err := job.Process()
+		if err == nil {
+			t.Fatal("Process() returned nil, want error for dropped connection")
+		}
+		if writer.writeCalls != 0 {
+			t.Errorf("Write called %d times, want 0", writer.writeCalls)
+		}
+	})
 }
