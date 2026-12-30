@@ -127,18 +127,27 @@ func readBookmarksFromCSVExport(exportCSVFileName string) (map[string]*bookmarkD
 	if err != nil {
 		return nil, err
 	}
+	defer csvFile.Close()
 	records, err := csv.NewReader(csvFile).ReadAll()
 	if err != nil {
 		return nil, err
 	}
 	bookmarks := map[string]*bookmarkData{}
-	for i := range records[1:] {
-		row := records[i]
-		url := row[0]
-		if url == "URL" {
+	if len(records) == 0 {
+		return bookmarks, nil
+	}
+	for i, row := range records {
+		if len(row) == 0 {
+			continue
+		}
+		if i == 0 && row[0] == "URL" {
 			// CSV title row
 			continue
 		}
+		if len(row) < 5 {
+			return nil, fmt.Errorf("csv row %d has %d columns, expected at least 5", i+1, len(row))
+		}
+		url := row[0]
 		bookmarks[url] = &bookmarkData{
 			BookmarkExportMeta: &bookmarkExportMeta{
 				// URL,Title,Selection,Folder,Timestamp
