@@ -48,7 +48,6 @@ jobs:
         registry: docker.io
         username: ${{ secrets.DOCKER_USERNAME }}
         password: ${{ secrets.DOCKER_PASSWORD }}
-        DOCKER_REGISTRY_URL: docker.io
     - name: Docker meta
       id: meta_step
       uses: docker/metadata-action@v6
