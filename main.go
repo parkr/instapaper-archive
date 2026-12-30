@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"runtime"
 	"strings"
 
 	"github.com/ochronus/instapaper-go-client/instapaper"
@@ -195,7 +194,10 @@ func main() {
 		log.Fatalf("unsupported output format: %q", outputFormat)
 	}
 
-	queue := NewJobQueue(runtime.NumCPU())
+	if numWorkers < 1 {
+		fatal("-workers must be at least 1, got %d", numWorkers)
+	}
+	queue := NewJobQueue(numWorkers)
 	queue.Start()
 	defer queue.Stop()
 
