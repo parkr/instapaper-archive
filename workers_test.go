@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,6 +119,95 @@ func TestJobQueueReturnsJoinedErrors(t *testing.T) {
 		}
 		if errors.Is(err, errUnrelated) {
 			t.Errorf("did not expect error to match %v, got %v", errUnrelated, err)
+		}
+	})
+}
+
+func TestRunArchive(t *testing.T) {
+	t.Run("all jobs and archive succeed", func(t *testing.T) {
+		q := NewJobQueue(2)
+		q.Start()
+
+		var ran atomic.Int64
+		err := runArchive(q, func() error {
+			q.Submit(funcJob{fn: func() error {
+				ran.Add(1)
+				return nil
+			}})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if got := ran.Load(); got != 1 {
+			t.Fatalf("expected 1 job to run, got %d", got)
+		}
+	})
+
+	t.Run("archive succeeds and jobs fail", func(t *testing.T) {
+		errFirst := errors.New("first job failure")
+		errSecond := errors.New("second job failure")
+
+		q := NewJobQueue(2)
+		q.Start()
+
+		err := runArchive(q, func() error {
+			q.Submit(funcJob{fn: func() error { return errFirst }})
+			q.Submit(funcJob{fn: func() error { return nil }})
+			q.Submit(funcJob{fn: func() error { return errSecond }})
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected joined job error, got nil")
+		}
+		if !errors.Is(err, errFirst) {
+			t.Errorf("expected error to match %v, got %v", errFirst, err)
+		}
+		if !errors.Is(err, errSecond) {
+			t.Errorf("expected error to match %v, got %v", errSecond, err)
+		}
+	})
+
+	t.Run("archive fails without job errors", func(t *testing.T) {
+		errArchive := errors.New("archive failure")
+
+		q := NewJobQueue(2)
+		q.Start()
+
+		err := runArchive(q, func() error {
+			return errArchive
+		})
+		if !errors.Is(err, errArchive) {
+			t.Fatalf("expected error to match %v, got %v", errArchive, err)
+		}
+	})
+
+	t.Run("archive fails and job fails", func(t *testing.T) {
+		errArchive := errors.New("archive failure")
+		errJob := errors.New("job write failure")
+
+		q := NewJobQueue(2)
+		q.Start()
+
+		var ran atomic.Int64
+		err := runArchive(q, func() error {
+			q.Submit(funcJob{fn: func() error {
+				ran.Add(1)
+				return errJob
+			}})
+			return errArchive
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !errors.Is(err, errArchive) {
+			t.Errorf("expected error to match %v, got %v", errArchive, err)
+		}
+		if !strings.Contains(err.Error(), errJob.Error()) {
+			t.Errorf("expected error %q to mention stop error %q", err.Error(), errJob.Error())
+		}
+		if got := ran.Load(); got != 1 {
+			t.Fatalf("expected 1 job to run before returning, got %d", got)
 		}
 	})
 }
