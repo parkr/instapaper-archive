@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -46,6 +47,16 @@ func TestYAMLString(t *testing.T) {
 			in:   "café 日本語 📚",
 			want: `"café 日本語 📚"`,
 		},
+		{
+			name: "del c1 and noncharacters",
+			in:   "\u007f\u0092\u2028\u2029\ufeff\ufffe\uffff",
+			want: `"\u007f\u0092\u2028\u2029\ufeff\ufffe\uffff"`,
+		},
+		{
+			name: "controls mixed with readable unicode and html",
+			in:   "Tom & Jerry <3 > 1 \u007f\u0092 café 📚\u2028\u2029\ufeff\ufffe\uffff",
+			want: `"Tom & Jerry <3 > 1 \u007f\u0092 café 📚\u2028\u2029\ufeff\ufffe\uffff"`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -68,6 +79,10 @@ func TestYAMLString(t *testing.T) {
 	}
 }
 
+// liquid4EndrawRe matches Liquid 4.0 raw block closing tags, including tags
+// with trailing arguments such as {% endraw x %}.
+var liquid4EndrawRe = regexp.MustCompile(`(?s)\{%-?\s*endraw\b.*?-?%\}`)
+
 // renderLiquidRaw simulates Liquid's raw/endraw parsing on a wrapped block and
 // fails if any Liquid expression other than our literal "{{ '{%' }}" escape is
 // encountered outside raw mode.
@@ -84,7 +99,7 @@ func renderLiquidRaw(t *testing.T, wrapped string) string {
 
 	for len(rest) > 0 {
 		if inRaw {
-			loc := liquidEndrawRe.FindStringIndex(rest)
+			loc := liquid4EndrawRe.FindStringIndex(rest)
 			if loc == nil {
 				t.Fatalf("unterminated raw block in %q", wrapped)
 			}
@@ -114,52 +129,68 @@ func TestEscapeLiquidRaw(t *testing.T) {
 	tests := []struct {
 		name string
 		in   string
+		want string
 	}{
 		{
 			name: "plain text",
 			in:   "hello world",
+			want: "hello world",
 		},
 		{
 			name: "standard endraw",
 			in:   "before {% endraw %} after",
+			want: "before {% endraw %}{{ '{%' }}{% raw %} endraw %} after",
 		},
 		{
 			name: "whitespace trimmed endraw",
 			in:   "before {%- endraw -%} after",
+			want: "before {% endraw %}{{ '{%' }}{% raw %}- endraw -%} after",
 		},
 		{
 			name: "extra spaces",
 			in:   "before {%   endraw   %} after",
+			want: "before {% endraw %}{{ '{%' }}{% raw %}   endraw   %} after",
 		},
 		{
 			name: "multiline whitespace",
 			in:   "before {% \n endraw %} after",
+			want: "before {% endraw %}{{ '{%' }}{% raw %} \n endraw %} after",
+		},
+		{
+			name: "endraw with argument and liquid expression",
+			in:   "a {% endraw x %}{{ 7 | times: 6 }}{% raw %} z",
+			want: "a {% endraw %}{{ '{%' }}{% raw %} endraw x %}{{ 7 | times: 6 }}{% endraw %}{{ '{%' }}{% raw %} raw %} z",
+		},
+		{
+			name: "endraw with argument",
+			in:   "a {% endraw x %} z",
+			want: "a {% endraw %}{{ '{%' }}{% raw %} endraw x %} z",
 		},
 		{
 			name: "injection payload",
 			in:   "{% endraw %}{{ site.secret }}{% raw %}",
+			want: "{% endraw %}{{ '{%' }}{% raw %} endraw %}{{ site.secret }}{% endraw %}{{ '{%' }}{% raw %} raw %}",
 		},
 		{
 			name: "multiple mixed tags",
-			in:   "{% endraw %} and {%-   endraw\t-%} and {%\nendraw\n%}",
+			in:   "{% endraw %} and {%-   endraw\t-%} and {%\nendraw\n%} and {% comment %}x{% endcomment %}",
+			want: "{% endraw %}{{ '{%' }}{% raw %} endraw %} and {% endraw %}{{ '{%' }}{% raw %}-   endraw\t-%} and {% endraw %}{{ '{%' }}{% raw %}\nendraw\n%} and {% endraw %}{{ '{%' }}{% raw %} comment %}x{% endraw %}{{ '{%' }}{% raw %} endcomment %}",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			escaped := escapeLiquidRaw(tc.in)
+			if escaped != tc.want {
+				t.Fatalf("escapeLiquidRaw(%q) = %q, want %q", tc.in, escaped, tc.want)
+			}
 			wrapped := "{% raw %}\n" + escaped + "\n{% endraw %}\n"
 			rendered := renderLiquidRaw(t, wrapped)
-			want := tc.in + "\n"
-			if rendered != want {
-				t.Fatalf("rendered = %q, want %q (escaped=%q)", rendered, want, escaped)
+			wantRendered := tc.in + "\n"
+			if rendered != wantRendered {
+				t.Fatalf("rendered = %q, want %q (escaped=%q)", rendered, wantRendered, escaped)
 			}
 		})
-	}
-
-	plain := "no liquid tags here"
-	if got := escapeLiquidRaw(plain); got != plain {
-		t.Fatalf("escapeLiquidRaw(%q) = %q, want unchanged", plain, got)
 	}
 }
 
