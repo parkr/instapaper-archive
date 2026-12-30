@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -225,6 +227,121 @@ func TestBookmarkData_GetTimeAndYYYYMMDD_FallbacksAndNoValidTime(t *testing.T) {
 			}
 			if got := tc.data.GetYYYYMMDD(); got != tc.wantDate {
 				t.Fatalf("GetYYYYMMDD() = %q, want %q", got, tc.wantDate)
+			}
+		})
+	}
+}
+
+func TestJekyllOutputWriter_SkipsDuplicatePostForSameID(t *testing.T) {
+	dir := t.TempDir()
+	w := jekyllOutputWriter{Directory: dir}
+	if err := w.Preflight(); err != nil {
+		t.Fatalf("Preflight() error = %v", err)
+	}
+
+	postsDir := filepath.Join(dir, "_posts")
+	oldPostPath := filepath.Join(postsDir, "2024-01-01-123.html")
+	sentinel := "existing post sentinel"
+	if err := os.WriteFile(oldPostPath, []byte(sentinel), 0644); err != nil {
+		t.Fatalf("WriteFile(%s) error = %v", oldPostPath, err)
+	}
+
+	bookmark := bookmarkData{
+		Bookmark: &instapaper.Bookmark{
+			ID:    123,
+			Title: "Test Post",
+		},
+		BookmarkExportMeta: &bookmarkExportMeta{
+			Timestamp: "1704153600", // 2024-01-02 00:00:00 UTC
+		},
+		FullText: "new body",
+	}
+
+	if err := w.Write(bookmark); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	newPostPath := filepath.Join(postsDir, "2024-01-02-123.html")
+	if _, err := os.Stat(newPostPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created, stat err = %v", newPostPath, err)
+	}
+
+	got, err := os.ReadFile(oldPostPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", oldPostPath, err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("existing post content = %q, want %q", string(got), sentinel)
+	}
+}
+
+func TestJekyllOutputWriter_WritesPostWhenOnlyNeighboringIDsExist(t *testing.T) {
+	dir := t.TempDir()
+	w := jekyllOutputWriter{Directory: dir}
+	if err := w.Preflight(); err != nil {
+		t.Fatalf("Preflight() error = %v", err)
+	}
+
+	postsDir := filepath.Join(dir, "_posts")
+	neighbors := []string{
+		"2024-01-01-9123.html",
+		"2024-01-01-1234.html",
+		"2024-01-01-999-123.html",
+	}
+	for _, name := range neighbors {
+		p := filepath.Join(postsDir, name)
+		if err := os.WriteFile(p, []byte("neighbor"), 0644); err != nil {
+			t.Fatalf("WriteFile(%s) error = %v", p, err)
+		}
+	}
+
+	bookmark := bookmarkData{
+		Bookmark: &instapaper.Bookmark{
+			ID:    123,
+			Title: "Test Post",
+		},
+		BookmarkExportMeta: &bookmarkExportMeta{
+			Timestamp: "1704153600", // 2024-01-02 00:00:00 UTC
+		},
+		FullText: "body",
+	}
+
+	if err := w.Write(bookmark); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	newPostPath := filepath.Join(postsDir, "2024-01-02-123.html")
+	if _, err := os.Stat(newPostPath); err != nil {
+		t.Fatalf("expected %s to be created, stat err = %v", newPostPath, err)
+	}
+}
+
+func TestIsPostFilenameForID(t *testing.T) {
+	cases := []struct {
+		name string
+		file string
+		id   string
+		want bool
+	}{
+		{name: "valid match", file: "2024-01-01-123.html", id: "123", want: true},
+		{name: "different date", file: "2020-12-31-123.html", id: "123", want: true},
+		{name: "valid sha id", file: "2024-01-01-sha-0123456789.html", id: "sha-0123456789", want: true},
+		{name: "wrong id prefix", file: "2024-01-01-9123.html", id: "123", want: false},
+		{name: "wrong id suffix", file: "2024-01-01-1234.html", id: "123", want: false},
+		{name: "extra segment", file: "2024-01-01-999-123.html", id: "123", want: false},
+		{name: "non-digit date", file: "202a-01-01-123.html", id: "123", want: false},
+		{name: "wrong date separator", file: "2024/01-01-123.html", id: "123", want: false},
+		{name: "wrong separator before id", file: "2024-01-01_123.html", id: "123", want: false},
+		{name: "wrong extension", file: "2024-01-01-123.md", id: "123", want: false},
+		{name: "short name", file: "123.html", id: "123", want: false},
+		{name: "empty name", file: "", id: "123", want: false},
+		{name: "directory path prefix", file: "_posts/2024-01-01-123.html", id: "123", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPostFilenameForID(tc.file, tc.id); got != tc.want {
+				t.Fatalf("isPostFilenameForID(%q, %q) = %v, want %v", tc.file, tc.id, got, tc.want)
 			}
 		})
 	}
