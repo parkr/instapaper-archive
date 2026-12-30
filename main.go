@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/ochronus/instapaper-go-client/instapaper"
@@ -165,7 +166,7 @@ func main() {
 	var exportCSVFileName string
 	flag.StringVar(&exportCSVFileName, "export-csv-file", "instapaper-export.csv", "The path to the instapaper export CSV")
 	var numWorkers int
-	flag.IntVar(&numWorkers, "workers", 10, "Number of workers")
+	flag.IntVar(&numWorkers, "workers", runtime.NumCPU(), "Number of workers")
 	var outputFormat string
 	flag.StringVar(&outputFormat, "format", "jekyll", "Archive format")
 	flag.Parse()
