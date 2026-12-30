@@ -20,13 +20,14 @@ func fatal(format string, args ...interface{}) {
 
 // readPassword reads the password from stdin.
 func readPassword(passwordFile string) (string, error) {
-	var err error
 	var f io.Reader = os.Stdin
 	if passwordFile != "-" {
-		f, err = os.Open(passwordFile)
+		file, err := os.Open(passwordFile)
 		if err != nil {
 			return "", fmt.Errorf("unable to read password file %q: %v", passwordFile, err)
 		}
+		defer file.Close()
+		f = file
 	}
 	data, err := io.ReadAll(f)
 	return strings.TrimSpace(string(data)), err

@@ -45,6 +45,7 @@ func fileContentsMatch(t *testing.T, path, expected string) {
 	if err != nil {
 		t.Fatalf("unable to open file: %v", err)
 	}
+	defer f.Close()
 	contents, err := io.ReadAll(f)
 	if err != nil {
 		t.Fatalf("unable to read file: %v", err)
