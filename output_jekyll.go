@@ -18,13 +18,13 @@ func (w jekyllOutputWriter) Preflight() error {
 	if err := os.MkdirAll(w.Directory, 0755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(w.Directory+"/_posts", 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(w.Directory, "_posts"), 0755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(w.Directory+"/_data", 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(w.Directory, "_data"), 0755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(w.Directory+"/_mirror", 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(w.Directory, "_mirror"), 0755); err != nil {
 		return err
 	}
 	return nil

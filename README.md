@@ -12,6 +12,8 @@ Usage of ./instapaper-archive:
     	The email address for the login credentials
   -export-csv-file string
     	The path to the instapaper export CSV (default "instapaper-export.csv")
+  -format string
+    	Archive format (default "jekyll")
   -password string
     	The password associated with the given email
   -password-file string
