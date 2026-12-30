@@ -6,6 +6,7 @@ package main
 // https://riptutorial.com/go/example/18325/job-queue-with-worker-pool
 
 import (
+	"errors"
 	"sync"
 )
 
@@ -19,6 +20,7 @@ type Worker struct {
 	done             *sync.WaitGroup
 	readyPool        chan chan Job
 	assignedJobQueue chan Job
+	onError          func(error)
 
 	quit chan bool
 }
@@ -31,17 +33,20 @@ type JobQueue struct {
 	dispatcherStopped *sync.WaitGroup
 	workersStopped    *sync.WaitGroup
 	quit              chan bool
+
+	errsMu sync.Mutex
+	errs   []error
 }
 
 // NewJobQueue - creates a new job queue
 func NewJobQueue(maxWorkers int) *JobQueue {
-	workersStopped := sync.WaitGroup{} // TODO: convert to error
-	readyPool := make(chan chan Job, maxWorkers)
-	workers := make([]*Worker, maxWorkers, maxWorkers)
-	for i := 0; i < maxWorkers; i++ {
-		workers[i] = NewWorker(readyPool, &workersStopped)
+	if maxWorkers < 1 {
+		maxWorkers = 1
 	}
-	return &JobQueue{
+	workersStopped := sync.WaitGroup{}
+	readyPool := make(chan chan Job, maxWorkers)
+	workers := make([]*Worker, maxWorkers)
+	q := &JobQueue{
 		internalQueue:     make(chan Job),
 		readyPool:         readyPool,
 		workers:           workers,
@@ -49,6 +54,21 @@ func NewJobQueue(maxWorkers int) *JobQueue {
 		workersStopped:    &workersStopped,
 		quit:              make(chan bool),
 	}
+	for i := 0; i < maxWorkers; i++ {
+		w := NewWorker(readyPool, &workersStopped)
+		w.onError = q.recordErr
+		workers[i] = w
+	}
+	return q
+}
+
+func (q *JobQueue) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	q.errsMu.Lock()
+	q.errs = append(q.errs, err)
+	q.errsMu.Unlock()
 }
 
 // Start - starts the worker routines and dispatcher routine
@@ -56,17 +76,20 @@ func (q *JobQueue) Start() {
 	for i := 0; i < len(q.workers); i++ {
 		q.workers[i].Start()
 	}
+	q.dispatcherStopped.Add(1)
 	go q.dispatch()
 }
 
-// Stop - stops the workers and sispatcher routine
-func (q *JobQueue) Stop() {
+// Stop - stops the workers and dispatcher routine and returns any job errors
+func (q *JobQueue) Stop() error {
 	q.quit <- true
 	q.dispatcherStopped.Wait()
+	q.errsMu.Lock()
+	defer q.errsMu.Unlock()
+	return errors.Join(q.errs...)
 }
 
 func (q *JobQueue) dispatch() {
-	q.dispatcherStopped.Add(1)
 	for {
 		select {
 		case job := <-q.internalQueue: // We got something in on our queue
@@ -100,13 +123,15 @@ func NewWorker(readyPool chan chan Job, done *sync.WaitGroup) *Worker {
 
 // Start - begins the job processing loop for the worker
 func (w *Worker) Start() {
+	w.done.Add(1)
 	go func() {
-		w.done.Add(1)
 		for {
 			w.readyPool <- w.assignedJobQueue // check the job queue in
 			select {
 			case job := <-w.assignedJobQueue: // see if anything has been assigned to the queue
-				_ = job.Process() // TODO: propagate error into errgroup
+				if err := job.Process(); err != nil && w.onError != nil {
+					w.onError(err)
+				}
 			case <-w.quit:
 				w.done.Done()
 				return
