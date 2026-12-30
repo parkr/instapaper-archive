@@ -1,4 +1,4 @@
-on: push
+on: [push, pull_request]
 name: Build & test
 jobs:
   buildAndTestDocker:
@@ -18,5 +18,4 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: mkdir -p tmp
-      - run: go test -v ./...
+      - run: go test -v -race ./...
