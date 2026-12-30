@@ -44,7 +44,7 @@ func (d *bookmarkData) GetTitle() string {
 	if d.BookmarkExportMeta != nil && d.BookmarkExportMeta.Title != "" {
 		return d.BookmarkExportMeta.Title
 	}
-	return "NO_HASH"
+	return "NO_TITLE"
 }
 
 func (d *bookmarkData) GetHash() string {
