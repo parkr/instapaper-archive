@@ -14,8 +14,31 @@ import (
 )
 
 func fatal(format string, args ...interface{}) {
-	fmt.Printf("fatal: "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "fatal: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+func validateAuthEnvAndEmail(clientID, clientSecret, emailAddress string) error {
+	if strings.TrimSpace(clientID) == "" {
+		return fmt.Errorf("missing required environment variable INSTAPAPER_CLIENT_ID")
+	}
+	if strings.TrimSpace(clientSecret) == "" {
+		return fmt.Errorf("missing required environment variable INSTAPAPER_CLIENT_SECRET")
+	}
+	if strings.TrimSpace(emailAddress) == "" {
+		return fmt.Errorf("missing required -email flag")
+	}
+	return nil
+}
+
+func validateClientConfig(clientID, clientSecret, emailAddress, password string) error {
+	if err := validateAuthEnvAndEmail(clientID, clientSecret, emailAddress); err != nil {
+		return err
+	}
+	if strings.TrimSpace(password) == "" {
+		return fmt.Errorf("missing required password (supply from stdin, via -password-file, or via -password)")
+	}
+	return nil
 }
 
 // readPassword reads the password from stdin.
@@ -34,9 +57,14 @@ func readPassword(passwordFile string) (string, error) {
 }
 
 func newInstapaperClient(emailAddress, password string) (*instapaper.Client, error) {
+	clientID := os.Getenv("INSTAPAPER_CLIENT_ID")
+	clientSecret := os.Getenv("INSTAPAPER_CLIENT_SECRET")
+	if err := validateClientConfig(clientID, clientSecret, emailAddress, password); err != nil {
+		return nil, err
+	}
 	apiClient, err := instapaper.NewClient(
-		os.Getenv("INSTAPAPER_CLIENT_ID"),
-		os.Getenv("INSTAPAPER_CLIENT_SECRET"),
+		clientID,
+		clientSecret,
 		emailAddress,
 		password,
 	)
@@ -181,7 +209,13 @@ func main() {
 	flag.StringVar(&outputFormat, "format", "jekyll", "Archive format")
 	flag.Parse()
 
-	if password == "" {
+	if err := validateAuthEnvAndEmail(os.Getenv("INSTAPAPER_CLIENT_ID"), os.Getenv("INSTAPAPER_CLIENT_SECRET"), emailAddress); err != nil {
+		fatal("%v", err)
+	}
+
+	if password != "" {
+		fmt.Fprintln(os.Stderr, "warning: -password may be visible in process listings; prefer -password-file or stdin")
+	} else {
 		var err error
 		password, err = readPassword(passwordFile)
 		if err != nil {
