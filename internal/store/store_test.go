@@ -55,6 +55,8 @@ func TestValidateID(t *testing.T) {
 		"",
 		".",
 		"..",
+		".x",
+		".hidden",
 		"../evil",
 		"a/b",
 		`a\b`,
@@ -540,6 +542,142 @@ func TestConcurrentWritesDistinctIDs(t *testing.T) {
 		t.Fatalf("len(List()) = %d, want %d", len(list), count)
 	}
 	assertNoTempFiles(t, s.BookmarksDir())
+}
+
+func TestWriteMetadataRefusesNewerSchema(t *testing.T) {
+	s := New(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatalf("Init error: %v", err)
+	}
+	future := []byte(`{"schema_version":2,"id":"1","url":"https://example.com","new_field":"keep"}` + "\n")
+	metaPath := filepath.Join(s.BookmarksDir(), "1.json")
+	if err := os.WriteFile(metaPath, future, 0644); err != nil {
+		t.Fatalf("os.WriteFile error: %v", err)
+	}
+
+	b := Bookmark{ID: "1", URL: "https://example.com", Title: "Downgrade"}
+
+	if _, err := s.WriteMetadata(b); err == nil {
+		t.Fatalf("WriteMetadata succeeded on newer schema_version, want error")
+	}
+	if _, err := s.WriteMetadataPreserveExisting(b, false); err == nil {
+		t.Fatalf("WriteMetadataPreserveExisting(false) succeeded on newer schema_version, want error")
+	}
+	if _, err := s.WriteMetadataPreserveExisting(b, true); err == nil {
+		t.Fatalf("WriteMetadataPreserveExisting(true) succeeded on newer schema_version, want error")
+	}
+
+	got, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile error: %v", err)
+	}
+	if !bytes.Equal(got, future) {
+		t.Fatalf("newer-schema file was modified:\ngot:  %s\nwant: %s", got, future)
+	}
+}
+
+func TestWriteMetadataRejectsLeadingDotID(t *testing.T) {
+	s := New(t.TempDir())
+	if _, err := s.WriteMetadata(Bookmark{ID: ".x", URL: "https://example.com"}); err == nil {
+		t.Fatalf("WriteMetadata(.x) succeeded, want error")
+	}
+}
+
+func TestZeroLengthHTMLTreatedAsMissing(t *testing.T) {
+	s := New(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatalf("Init error: %v", err)
+	}
+	htmlPath := filepath.Join(s.BookmarksDir(), "3.html")
+	if err := os.WriteFile(htmlPath, nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile empty error: %v", err)
+	}
+
+	has, err := s.HasHTML("3")
+	if err != nil || has {
+		t.Fatalf("HasHTML(3) on empty file = (%v, %v), want (false, nil)", has, err)
+	}
+	data, ok, err := s.ReadHTML("3")
+	if err != nil || ok || data != nil {
+		t.Fatalf("ReadHTML(3) on empty file = (%q, %v, %v), want (nil, false, nil)", data, ok, err)
+	}
+
+	content := []byte("<p>ok</p>")
+	status, err := s.WriteHTMLOnce("3", content)
+	if err != nil || status != StatusWritten {
+		t.Fatalf("WriteHTMLOnce(3) on empty file = (%v, %v), want (%v, nil)", status, err, StatusWritten)
+	}
+	has, err = s.HasHTML("3")
+	if err != nil || !has {
+		t.Fatalf("HasHTML(3) after repair = (%v, %v), want (true, nil)", has, err)
+	}
+	data, ok, err = s.ReadHTML("3")
+	if err != nil || !ok || !bytes.Equal(data, content) {
+		t.Fatalf("ReadHTML(3) after repair = (%q, %v, %v), want (%q, true, nil)", data, ok, err, content)
+	}
+	status, err = s.WriteHTMLOnce("3", []byte("<p>replacement</p>"))
+	if err != nil || status != StatusUnchanged {
+		t.Fatalf("WriteHTMLOnce(3) second write = (%v, %v), want (%v, nil)", status, err, StatusUnchanged)
+	}
+}
+
+func TestReadMetadataAndListValidateFilenameAndRecord(t *testing.T) {
+	cases := []struct {
+		name     string
+		filename string
+		id       string
+		body     string
+	}{
+		{
+			name:     "null_json",
+			filename: "2.json",
+			id:       "2",
+			body:     "null",
+		},
+		{
+			name:     "zero_schema_version",
+			filename: "4.json",
+			id:       "4",
+			body:     `{"schema_version":0,"id":"4","url":"https://example.com"}`,
+		},
+		{
+			name:     "traversal_id_mismatch",
+			filename: "1 copy.json",
+			id:       "1 copy",
+			body:     `{"schema_version":1,"id":"../../x","url":"https://example.com"}`,
+		},
+		{
+			name:     "conflicted_copy_id_mismatch",
+			filename: "123 (conflicted copy).json",
+			id:       "123 (conflicted copy)",
+			body:     `{"schema_version":1,"id":"123","url":"https://example.com"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(t.TempDir())
+			if err := s.Init(); err != nil {
+				t.Fatalf("Init error: %v", err)
+			}
+			fullPath := filepath.Join(s.BookmarksDir(), tc.filename)
+			if err := os.WriteFile(fullPath, []byte(tc.body), 0644); err != nil {
+				t.Fatalf("os.WriteFile error: %v", err)
+			}
+
+			if _, err := s.ReadMetadata(tc.id); err == nil {
+				t.Fatalf("ReadMetadata(%q) succeeded, want error", tc.id)
+			} else if !strings.Contains(err.Error(), tc.filename) {
+				t.Fatalf("ReadMetadata(%q) error %q does not name file %q", tc.id, err.Error(), tc.filename)
+			}
+
+			if _, err := s.List(); err == nil {
+				t.Fatalf("List() succeeded with invalid file %q, want error", tc.filename)
+			} else if !strings.Contains(err.Error(), tc.filename) {
+				t.Fatalf("List() error %q does not name file %q", err.Error(), tc.filename)
+			}
+		})
+	}
 }
 
 func assertNoTempFiles(t *testing.T, dir string) {

@@ -63,8 +63,8 @@ func ValidateID(id string) error {
 	if id == "" {
 		return errors.New("bookmark ID must not be empty")
 	}
-	if id == "." || id == ".." {
-		return fmt.Errorf("bookmark ID %q must not be a relative path segment", id)
+	if strings.HasPrefix(id, ".") {
+		return fmt.Errorf("bookmark ID %q must not start with '.'", id)
 	}
 	if strings.ContainsRune(id, '/') || strings.ContainsRune(id, '\\') || strings.ContainsRune(id, filepath.Separator) {
 		return fmt.Errorf("bookmark ID %q must not contain path separators", id)

@@ -11,7 +11,7 @@ build:
 	go build $(PKG)
 
 test:
-	go test $(PKG)
+	go test $(PKG)/...
 
 docker-build:
 	docker build -t $(TAG) .

@@ -83,6 +83,29 @@ func (s *Store) HTMLPath(id string) (string, error) {
 	return filepath.Join(s.BookmarksDir(), id+".html"), nil
 }
 
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func checkExistingSchemaVersion(path string, existing []byte) error {
+	var header struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+	if err := json.Unmarshal(existing, &header); err == nil && header.SchemaVersion > CurrentSchemaVersion {
+		return fmt.Errorf("cannot overwrite %s: schema_version %d is newer than supported version %d", path, header.SchemaVersion, CurrentSchemaVersion)
+	}
+	return nil
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
@@ -104,6 +127,10 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -111,10 +138,13 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	cleanup = false
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return err
+	}
 	return nil
 }
 
-func (s *Store) writePreserveExisting(path string, data []byte, overwrite bool) (WriteStatus, error) {
+func (s *Store) writePreserveExisting(path string, data []byte, overwrite bool, validateExisting func(path string, existing []byte) error) (WriteStatus, error) {
 	existing, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -127,6 +157,11 @@ func (s *Store) writePreserveExisting(path string, data []byte, overwrite bool) 
 			return StatusUnchanged, err
 		}
 		return StatusWritten, nil
+	}
+	if validateExisting != nil {
+		if err := validateExisting(path, existing); err != nil {
+			return StatusUnchanged, err
+		}
 	}
 	if bytes.Equal(existing, data) {
 		return StatusUnchanged, nil
@@ -141,6 +176,7 @@ func (s *Store) writePreserveExisting(path string, data []byte, overwrite bool) 
 }
 
 // WriteMetadata atomically writes normalized metadata for b when missing or changed.
+// It refuses to overwrite an existing file with a schema_version newer than CurrentSchemaVersion.
 func (s *Store) WriteMetadata(b Bookmark) (WriteStatus, error) {
 	path, err := s.MetadataPath(b.ID)
 	if err != nil {
@@ -151,8 +187,13 @@ func (s *Store) WriteMetadata(b Bookmark) (WriteStatus, error) {
 		return StatusUnchanged, err
 	}
 	existing, err := os.ReadFile(path)
-	if err == nil && bytes.Equal(existing, data) {
-		return StatusUnchanged, nil
+	if err == nil {
+		if err := checkExistingSchemaVersion(path, existing); err != nil {
+			return StatusUnchanged, err
+		}
+		if bytes.Equal(existing, data) {
+			return StatusUnchanged, nil
+		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return StatusUnchanged, err
@@ -171,6 +212,8 @@ func (s *Store) WriteMetadata(b Bookmark) (WriteStatus, error) {
 // WriteMetadataPreserveExisting writes normalized metadata for b when missing,
 // returns StatusUnchanged when identical, and reports StatusConflict without
 // modifying an existing file when content differs and overwrite is false.
+// It refuses to overwrite an existing file with a schema_version newer than
+// CurrentSchemaVersion, even when overwrite is true.
 func (s *Store) WriteMetadataPreserveExisting(b Bookmark, overwrite bool) (WriteStatus, error) {
 	path, err := s.MetadataPath(b.ID)
 	if err != nil {
@@ -180,11 +223,11 @@ func (s *Store) WriteMetadataPreserveExisting(b Bookmark, overwrite bool) (Write
 	if err != nil {
 		return StatusUnchanged, err
 	}
-	return s.writePreserveExisting(path, data, overwrite)
+	return s.writePreserveExisting(path, data, overwrite, checkExistingSchemaVersion)
 }
 
-// WriteHTMLOnce writes html for id only if the HTML file does not already exist.
-// Empty html is skipped and returns StatusUnchanged.
+// WriteHTMLOnce writes html for id only if the HTML file does not already exist
+// or is empty (zero bytes). Empty html is skipped and returns StatusUnchanged.
 func (s *Store) WriteHTMLOnce(id string, html []byte) (WriteStatus, error) {
 	path, err := s.HTMLPath(id)
 	if err != nil {
@@ -193,15 +236,21 @@ func (s *Store) WriteHTMLOnce(id string, html []byte) (WriteStatus, error) {
 	if len(html) == 0 {
 		return StatusUnchanged, nil
 	}
-	_, err = os.Stat(path)
+	info, err := os.Stat(path)
 	if err == nil {
-		return StatusUnchanged, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+		if info.IsDir() {
+			return StatusUnchanged, fmt.Errorf("%s is a directory", path)
+		}
+		if info.Size() > 0 {
+			return StatusUnchanged, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return StatusUnchanged, err
 	}
-	if err := s.Init(); err != nil {
-		return StatusUnchanged, err
+	if errors.Is(err, os.ErrNotExist) {
+		if err := s.Init(); err != nil {
+			return StatusUnchanged, err
+		}
 	}
 	if err := writeFileAtomic(path, html, 0644); err != nil {
 		return StatusUnchanged, err
@@ -220,18 +269,21 @@ func (s *Store) WriteHTMLPreserveExisting(id string, html []byte, overwrite bool
 	if len(html) == 0 {
 		return StatusUnchanged, nil
 	}
-	return s.writePreserveExisting(path, html, overwrite)
+	return s.writePreserveExisting(path, html, overwrite, nil)
 }
 
-// HasHTML reports whether an HTML file exists for id.
+// HasHTML reports whether a non-empty HTML file exists for id.
 func (s *Store) HasHTML(id string) (bool, error) {
 	path, err := s.HTMLPath(id)
 	if err != nil {
 		return false, err
 	}
-	_, err = os.Stat(path)
+	info, err := os.Stat(path)
 	if err == nil {
-		return true, nil
+		if info.IsDir() {
+			return false, fmt.Errorf("%s is a directory", path)
+		}
+		return info.Size() > 0, nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -239,8 +291,9 @@ func (s *Store) HasHTML(id string) (bool, error) {
 	return false, err
 }
 
-// ReadMetadata reads and decodes the metadata file for id, rejecting schema
-// versions newer than CurrentSchemaVersion.
+// ReadMetadata reads and decodes the metadata file for id, verifying that the
+// record's schema_version is within [1, CurrentSchemaVersion] and its ID matches
+// the filename.
 func (s *Store) ReadMetadata(id string) (Bookmark, error) {
 	path, err := s.MetadataPath(id)
 	if err != nil {
@@ -252,16 +305,22 @@ func (s *Store) ReadMetadata(id string) (Bookmark, error) {
 	}
 	var b Bookmark
 	if err := json.Unmarshal(data, &b); err != nil {
-		return Bookmark{}, fmt.Errorf("parse bookmark %q: %w", id, err)
+		return Bookmark{}, fmt.Errorf("parse bookmark %s: %w", path, err)
+	}
+	if b.SchemaVersion < 1 {
+		return Bookmark{}, fmt.Errorf("bookmark %s has invalid schema_version %d (must be >= 1)", path, b.SchemaVersion)
 	}
 	if b.SchemaVersion > CurrentSchemaVersion {
-		return Bookmark{}, fmt.Errorf("bookmark %q has unsupported schema_version %d (max supported %d)", id, b.SchemaVersion, CurrentSchemaVersion)
+		return Bookmark{}, fmt.Errorf("bookmark %s has unsupported schema_version %d (max supported %d)", path, b.SchemaVersion, CurrentSchemaVersion)
+	}
+	if b.ID != id {
+		return Bookmark{}, fmt.Errorf("bookmark %s has id %q, expected %q to match filename", path, b.ID, id)
 	}
 	return b, nil
 }
 
-// ReadHTML reads the archived HTML for id. If the file does not exist, it
-// returns (nil, false, nil).
+// ReadHTML reads the archived HTML for id. If the file does not exist or is
+// empty (zero bytes), it returns (nil, false, nil).
 func (s *Store) ReadHTML(id string) ([]byte, bool, error) {
 	path, err := s.HTMLPath(id)
 	if err != nil {
@@ -273,6 +332,9 @@ func (s *Store) ReadHTML(id string) ([]byte, bool, error) {
 			return nil, false, nil
 		}
 		return nil, false, err
+	}
+	if len(data) == 0 {
+		return nil, false, nil
 	}
 	return data, true, nil
 }
