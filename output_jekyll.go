@@ -67,6 +67,13 @@ func (w jekyllOutputWriter) writeJekyllPost(bookmark bookmarkData) error {
 	if fileExists(outputFilePath) {
 		return nil
 	}
+	exists, err := hasExistingPostForID(filepath.Join(w.Directory, "_posts"), bookmark.GetID())
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
 	var buf bytes.Buffer
 	buf.WriteString("---\n")
 	buf.WriteString("archive_id: \"" + bookmark.GetID() + "\"\n")
@@ -108,4 +115,37 @@ func (w jekyllOutputWriter) writeHighlightsFile(bookmark bookmarkData) error {
 		return err
 	}
 	return os.WriteFile(outputFilePath, data, 0644)
+}
+
+func hasExistingPostForID(postsDir, id string) (bool, error) {
+	entries, err := os.ReadDir(postsDir)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && isPostFilenameForID(entry.Name(), id) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isPostFilenameForID(name, id string) bool {
+	// Match YYYY-MM-DD-<id>.html exactly without globbing.
+	if len(name) != 10+1+len(id)+5 {
+		return false
+	}
+	if name[10] != '-' || name[11:11+len(id)] != id || name[11+len(id):] != ".html" {
+		return false
+	}
+	for i := 0; i < 10; i++ {
+		if i == 4 || i == 7 {
+			if name[i] != '-' {
+				return false
+			}
+		} else if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

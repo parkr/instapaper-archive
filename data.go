@@ -72,16 +72,25 @@ func (d bookmarkData) GetURL() string {
 	return "NO_URL"
 }
 
-func (d bookmarkData) GetYYYYMMDD() string {
+func (d bookmarkData) GetTime() (time.Time, bool) {
+	if d.BookmarkExportMeta != nil && d.BookmarkExportMeta.Timestamp != "" {
+		unix, err := strconv.ParseInt(d.BookmarkExportMeta.Timestamp, 10, 64)
+		if err == nil && unix > 0 {
+			return time.Unix(unix, 0).UTC(), true
+		}
+	}
 	if d.Bookmark != nil && d.Bookmark.Time > 0 {
-		return time.Unix(int64(d.Bookmark.Time), 0).Format("2006-01-02")
+		return time.Unix(int64(d.Bookmark.Time), 0).UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func (d bookmarkData) GetYYYYMMDD() string {
+	if t, ok := d.GetTime(); ok {
+		return t.UTC().Format("2006-01-02")
 	}
 	if d.BookmarkExportMeta != nil && d.BookmarkExportMeta.Timestamp != "" {
-		unix, err := strconv.Atoi(d.BookmarkExportMeta.Timestamp)
-		if err != nil {
-			return "2001-10-10" // error, Instapaper didn't exist then
-		}
-		return time.Unix(int64(unix), 0).Format("2006-01-02")
+		return "2001-10-10" // error, Instapaper didn't exist then
 	}
 	return "2000-01-01" // error, Instapaper didn't exist then
 }
