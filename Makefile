@@ -1,4 +1,4 @@
-PKG=github.com/parkr/instapaper-archive
+PKG=github.com/parkr/instapaper-archive/v2
 REV ?=$(shell git rev-parse HEAD)
 TAG=ghcr.io/parkr/instapaper-archive:$(REV)
 
