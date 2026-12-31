@@ -207,10 +207,22 @@ func main() {
 
 	queue := NewJobQueue(runtime.NumCPU())
 	queue.Start()
-	defer queue.Stop()
-
-	err = createInstapaperArchive(*apiClient, directory, exportCSVFileName, outputWriter, queue)
+	err = runArchive(queue, func() error {
+		return createInstapaperArchive(*apiClient, directory, exportCSVFileName, outputWriter, queue)
+	})
 	if err != nil {
-		fatal("error creating instapaper archive: %v", err)
+		fatal("error archiving bookmarks: %v", err)
 	}
+}
+
+func runArchive(queue *JobQueue, archiveFn func() error) error {
+	err := archiveFn()
+	stopErr := queue.Stop()
+	if err != nil {
+		if stopErr != nil {
+			return fmt.Errorf("%w (also failed to stop queue: %v)", err, stopErr)
+		}
+		return err
+	}
+	return stopErr
 }
