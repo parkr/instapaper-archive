@@ -19,7 +19,11 @@ func TestJekyllOutputWriter_Preflight(t *testing.T) {
 		t.Fatalf("preflight failed: %v", err)
 	}
 	for _, subdir := range []string{"_posts", "_data", "_mirror"} {
-		if !fileExists(filepath.Join(w.Directory, subdir)) {
+		exists, err := fileExists(filepath.Join(w.Directory, subdir))
+		if err != nil {
+			t.Fatalf("fileExists(%q) returned unexpected error: %v", subdir, err)
+		}
+		if !exists {
 			t.Fatalf("expected subdirectory %q to exist", subdir)
 		}
 	}
