@@ -101,7 +101,11 @@ func assertBookmarkFiles(t *testing.T, writer jekyllOutputWriter, data *bookmark
 		},
 	}
 	for _, f := range files {
-		if got := fileExists(f.path); got != f.want {
+		got, err := fileExists(f.path)
+		if err != nil {
+			t.Fatalf("fileExists(%s) returned unexpected error: %v", f.path, err)
+		}
+		if got != f.want {
 			t.Errorf("%s (%s) exists = %v, want %v", f.name, f.path, got, f.want)
 		}
 	}

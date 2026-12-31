@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 
 	"github.com/ochronus/instapaper-go-client/instapaper"
 )
@@ -84,9 +83,4 @@ func (j *InstapaperBookmarkDownloadJob) Process() error {
 		log.Printf("[%s] archived bookmark", j.BookmarkData.GetID())
 	}
 	return errors.Join(errs...)
-}
-
-func fileExists(filename string) bool {
-	_, err := os.Stat(filename)
-	return !errors.Is(err, os.ErrNotExist)
 }

@@ -59,22 +59,30 @@ func (w jekyllOutputWriter) WritePartial(bookmark bookmarkData, textOK, highligh
 
 func (w jekyllOutputWriter) writeJSONFile(bookmark bookmarkData) error {
 	outputFilePath := filepath.Join(w.Directory, "_data", fmt.Sprintf("%s.json", bookmark.GetID()))
-	if fileExists(outputFilePath) {
+	exists, err := fileExists(outputFilePath)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return nil
 	}
 	data, err := json.MarshalIndent(bookmark, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(outputFilePath, data, 0644)
+	return writeFileAtomic(outputFilePath, data, 0644)
 }
 
 func (w jekyllOutputWriter) writeJekyllPost(bookmark bookmarkData) error {
 	outputFilePath := filepath.Join(w.Directory, "_posts", fmt.Sprintf("%s-%s.html", bookmark.GetYYYYMMDD(), bookmark.GetID()))
-	if fileExists(outputFilePath) {
+	exists, err := fileExists(outputFilePath)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return nil
 	}
-	exists, err := hasExistingPostForID(filepath.Join(w.Directory, "_posts"), bookmark.GetID())
+	exists, err = hasExistingPostForID(filepath.Join(w.Directory, "_posts"), bookmark.GetID())
 	if err != nil {
 		return err
 	}
@@ -93,7 +101,7 @@ func (w jekyllOutputWriter) writeJekyllPost(bookmark bookmarkData) error {
 		buf.WriteString("\n")
 		buf.WriteString("{% endraw %}\n")
 	}
-	return os.WriteFile(outputFilePath, buf.Bytes(), 0644)
+	return writeFileAtomic(outputFilePath, buf.Bytes(), 0644)
 }
 
 func (w jekyllOutputWriter) writeTextFile(bookmark bookmarkData) error {
@@ -102,10 +110,14 @@ func (w jekyllOutputWriter) writeTextFile(bookmark bookmarkData) error {
 	}
 
 	outputFilePath := filepath.Join(w.Directory, "_mirror", fmt.Sprintf("%s.html", bookmark.GetID()))
-	if fileExists(outputFilePath) {
+	exists, err := fileExists(outputFilePath)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return nil
 	}
-	return os.WriteFile(outputFilePath, []byte(bookmark.FullText), 0644)
+	return writeFileAtomic(outputFilePath, []byte(bookmark.FullText), 0644)
 }
 
 func (w jekyllOutputWriter) writeHighlightsFile(bookmark bookmarkData) error {
@@ -114,14 +126,18 @@ func (w jekyllOutputWriter) writeHighlightsFile(bookmark bookmarkData) error {
 	}
 
 	outputFilePath := filepath.Join(w.Directory, "_data", fmt.Sprintf("%s.highlights.json", bookmark.GetID()))
-	if fileExists(outputFilePath) {
+	exists, err := fileExists(outputFilePath)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return nil
 	}
 	data, err := json.MarshalIndent(bookmark.Highlights, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(outputFilePath, data, 0644)
+	return writeFileAtomic(outputFilePath, data, 0644)
 }
 
 func hasExistingPostForID(postsDir, id string) (bool, error) {
