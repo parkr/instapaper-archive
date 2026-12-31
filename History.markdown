@@ -2,7 +2,7 @@
 
 ### Breaking Changes
 
-- Upgrade Go module path to `github.com/parkr/instapaper-archive/v2` for Go v2+ compliance
+- Upgrade Go module path to `github.com/parkr/instapaper-archive/v2` for Go v2+ compliance (#121)
 - Upgrade Go to 1.27 and replace deprecated io/ioutil (#107)
 - Format bookmark dates in UTC, use 64-bit timestamps, and add GetTime (#113)
 - Validate CLI inputs early, write fatal errors to stderr, and warn on -password (#119)
@@ -10,6 +10,7 @@
 ### Enhancements
 
 - Add canonical v2 bookmark store package under internal/store (#120)
+- Add release workflow for precompiled binaries (#122)
 
 ### Bug Fixes
 
