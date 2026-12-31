@@ -215,3 +215,96 @@ func TestHugoIdempotencyAndInvalidID(t *testing.T) {
 		}
 	}
 }
+
+func TestHugoStaleCleanup(t *testing.T) {
+	storeDir := t.TempDir()
+	st := store.New(storeDir)
+	outDir := t.TempDir()
+
+	// Seed hand-written files that must never be deleted.
+	bookmarksDir := filepath.Join(outDir, "content", "bookmarks")
+	if err := os.MkdirAll(bookmarksDir, 0755); err != nil {
+		t.Fatalf("MkdirAll bookmarks: %v", err)
+	}
+	aboutPage := filepath.Join(bookmarksDir, "about.md")
+	otherPost := filepath.Join(bookmarksDir, "2020-01-01-other.html")
+	for _, f := range []string{aboutPage, otherPost} {
+		if err := os.WriteFile(f, []byte("manual"), 0644); err != nil {
+			t.Fatalf("WriteFile %s: %v", f, err)
+		}
+	}
+
+	// Place pre-manifest stale file for bookmark 9.
+	preManifestPost := filepath.Join(bookmarksDir, "2023-11-14-9.html")
+	if err := os.WriteFile(preManifestPost, []byte("old"), 0644); err != nil {
+		t.Fatalf("WriteFile pre-manifest post: %v", err)
+	}
+
+	b := store.Bookmark{
+		ID:      "9",
+		Title:   "Hugo Shift",
+		SavedAt: time.Date(2023, 11, 16, 0, 30, 0, 0, time.UTC).Unix(),
+	}
+	if _, err := st.WriteMetadata(b); err != nil {
+		t.Fatalf("WriteMetadata: %v", err)
+	}
+	if _, err := st.WriteHTMLOnce(b.ID, []byte("<p>body</p>")); err != nil {
+		t.Fatalf("WriteHTMLOnce: %v", err)
+	}
+
+	renderOnce := func(byYear bool) {
+		t.Helper()
+		r, err := New("hugo", Options{OutputDir: outDir, ByYear: byYear})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := RenderStore(st, r); err != nil {
+			t.Fatalf("RenderStore: %v", err)
+		}
+	}
+
+	// 1. First render sweeps pre-manifest stale file.
+	renderOnce(false)
+	assertNotExists(t, preManifestPost)
+	assertExists(t, filepath.Join(bookmarksDir, "2023-11-16-9.html"))
+	assertExists(t, filepath.Join(bookmarksDir, "_index.md"))
+	assertExists(t, filepath.Join(outDir, "data", "bookmarks", "9.json"))
+
+	// 2. Shift SavedAt across midnight UTC -> old post removed.
+	b.SavedAt = time.Date(2023, 11, 17, 0, 30, 0, 0, time.UTC).Unix()
+	if _, err := st.WriteMetadata(b); err != nil {
+		t.Fatalf("WriteMetadata shifted: %v", err)
+	}
+	renderOnce(false)
+	assertNotExists(t, filepath.Join(bookmarksDir, "2023-11-16-9.html"))
+	assertExists(t, filepath.Join(bookmarksDir, "2023-11-17-9.html"))
+
+	// 3. Switch to by-year -> flat post removed, year post and _index.md created.
+	renderOnce(true)
+	assertNotExists(t, filepath.Join(bookmarksDir, "2023-11-17-9.html"))
+	assertExists(t, filepath.Join(bookmarksDir, "2023", "2023-11-17-9.html"))
+	assertExists(t, filepath.Join(bookmarksDir, "2023", "_index.md"))
+
+	// 4. Switch back to flat -> year post, year _index.md, and empty year dir removed.
+	renderOnce(false)
+	assertNotExists(t, filepath.Join(bookmarksDir, "2023", "2023-11-17-9.html"))
+	assertNotExists(t, filepath.Join(bookmarksDir, "2023", "_index.md"))
+	assertNotExists(t, filepath.Join(bookmarksDir, "2023"))
+	assertExists(t, filepath.Join(bookmarksDir, "2023-11-17-9.html"))
+
+	// 5. Delete bookmark from store and re-render -> generated post and data JSON removed.
+	if err := os.Remove(filepath.Join(st.BookmarksDir(), "9.json")); err != nil {
+		t.Fatalf("Remove 9.json: %v", err)
+	}
+	if err := os.Remove(filepath.Join(st.BookmarksDir(), "9.html")); err != nil {
+		t.Fatalf("Remove 9.html: %v", err)
+	}
+	renderOnce(false)
+	assertNotExists(t, filepath.Join(bookmarksDir, "2023-11-17-9.html"))
+	assertNotExists(t, filepath.Join(outDir, "data", "bookmarks", "9.json"))
+	assertExists(t, filepath.Join(bookmarksDir, "_index.md"))
+
+	// Hand-written files remain untouched throughout.
+	assertExists(t, aboutPage)
+	assertExists(t, otherPost)
+}

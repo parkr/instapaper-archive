@@ -269,3 +269,110 @@ func TestRenderStoreEndToEnd(t *testing.T) {
 		t.Fatalf("expected no mirror file for empty HTML bookmark 102, got err=%v", err)
 	}
 }
+
+func TestRenderStoreMissingAndEmptyBookmarksDir(t *testing.T) {
+	t.Run("missing store dir does not create output dir", func(t *testing.T) {
+		storeDir := filepath.Join(t.TempDir(), "does-not-exist")
+		outDir := filepath.Join(t.TempDir(), "out")
+		r, err := New("jekyll", Options{OutputDir: outDir})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := RenderStore(store.New(storeDir), r); err == nil {
+			t.Fatal("expected error for missing store directory, got nil")
+		}
+		if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+			t.Fatalf("expected output dir not to be created, got err=%v", err)
+		}
+	})
+
+	t.Run("store dir without bookmarks subdir does not create output dir", func(t *testing.T) {
+		storeDir := t.TempDir()
+		outDir := filepath.Join(t.TempDir(), "out")
+		r, err := New("hugo", Options{OutputDir: outDir})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := RenderStore(store.New(storeDir), r); err == nil {
+			t.Fatal("expected error for missing bookmarks subdirectory, got nil")
+		}
+		if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+			t.Fatalf("expected output dir not to be created, got err=%v", err)
+		}
+	})
+
+	t.Run("bookmarks path is a file does not create output dir", func(t *testing.T) {
+		storeDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(storeDir, "bookmarks"), []byte("not a dir"), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		outDir := filepath.Join(t.TempDir(), "out")
+		r, err := New("jekyll", Options{OutputDir: outDir})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := RenderStore(store.New(storeDir), r); err == nil {
+			t.Fatal("expected error when bookmarks path is a file, got nil")
+		}
+		if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+			t.Fatalf("expected output dir not to be created, got err=%v", err)
+		}
+	})
+
+	t.Run("existing empty bookmarks dir succeeds with 0", func(t *testing.T) {
+		storeDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(storeDir, "bookmarks"), 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		outDir := filepath.Join(t.TempDir(), "out")
+		r, err := New("jekyll", Options{OutputDir: outDir})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		count, err := RenderStore(store.New(storeDir), r)
+		if err != nil {
+			t.Fatalf("RenderStore: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("count = %d, want 0", count)
+		}
+	})
+}
+
+func TestManifestSafetyAndDateMatch(t *testing.T) {
+	parent := t.TempDir()
+	outDir := filepath.Join(parent, "site")
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	sentinel := filepath.Join(parent, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0644); err != nil {
+		t.Fatalf("WriteFile sentinel: %v", err)
+	}
+
+	manifest := `{"files": ["../sentinel.txt", "` + sentinel + `", ".", "..", "_posts/../../sentinel.txt", "` + manifestFilename + `"]}`
+	if err := os.WriteFile(filepath.Join(outDir, manifestFilename), []byte(manifest), 0644); err != nil {
+		t.Fatalf("WriteFile manifest: %v", err)
+	}
+	if err := removeStaleFromManifest(outDir, map[string]struct{}{}); err != nil {
+		t.Fatalf("removeStaleFromManifest: %v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel should not have been deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, manifestFilename)); err != nil {
+		t.Fatalf("manifest should not have been deleted by self-entry: %v", err)
+	}
+
+	if id, ok := matchDatePrefixedHTML("2023-11-14-9.html"); !ok || id != "9" {
+		t.Fatalf("got (%q, %v), want (\"9\", true)", id, ok)
+	}
+	if id, ok := matchDatePrefixedHTML("2023-11-14-url-abc.html"); !ok || id != "url-abc" {
+		t.Fatalf("got (%q, %v), want (\"url-abc\", true)", id, ok)
+	}
+	for _, bad := range []string{"2020-01-01-handwritten.md", "2023-11-4-9.html", "2023-11-14-.html", "about.html", "abcd-11-14-9.html"} {
+		if id, ok := matchDatePrefixedHTML(bad); ok {
+			t.Fatalf("matchDatePrefixedHTML(%q) = (%q, true), want false", bad, id)
+		}
+	}
+}

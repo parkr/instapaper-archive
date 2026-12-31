@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -10,11 +11,17 @@ import (
 )
 
 type jekyllRenderer struct {
-	opts Options
+	opts        Options
+	written     map[string]struct{}
+	renderedIDs map[string]struct{}
 }
 
 func newJekyll(opts Options) Renderer {
-	return &jekyllRenderer{opts: opts}
+	return &jekyllRenderer{
+		opts:        opts,
+		written:     make(map[string]struct{}),
+		renderedIDs: make(map[string]struct{}),
+	}
 }
 
 func (r *jekyllRenderer) Preflight() error {
@@ -30,15 +37,20 @@ func (r *jekyllRenderer) Render(b store.Bookmark, html []byte) error {
 	if err := store.ValidateID(b.ID); err != nil {
 		return err
 	}
+	r.renderedIDs[b.ID] = struct{}{}
 
 	metaJSON, err := store.MarshalBookmark(b)
 	if err != nil {
 		return err
 	}
-	if err := writeIfChanged(filepath.Join(r.opts.OutputDir, "_data", b.ID+".json"), metaJSON, 0644); err != nil {
+	metaRel := filepath.ToSlash(filepath.Join("_data", b.ID+".json"))
+	if err := writeIfChanged(filepath.Join(r.opts.OutputDir, filepath.FromSlash(metaRel)), metaJSON, 0644); err != nil {
 		return err
 	}
+	r.written[metaRel] = struct{}{}
 
+	highlightsRel := filepath.ToSlash(filepath.Join("_data", b.ID+".highlights.json"))
+	highlightsPath := filepath.Join(r.opts.OutputDir, filepath.FromSlash(highlightsRel))
 	if len(b.Highlights) > 0 {
 		var hbuf bytes.Buffer
 		enc := json.NewEncoder(&hbuf)
@@ -47,7 +59,12 @@ func (r *jekyllRenderer) Render(b store.Bookmark, html []byte) error {
 		if err := enc.Encode(b.Highlights); err != nil {
 			return err
 		}
-		if err := writeIfChanged(filepath.Join(r.opts.OutputDir, "_data", b.ID+".highlights.json"), hbuf.Bytes(), 0644); err != nil {
+		if err := writeIfChanged(highlightsPath, hbuf.Bytes(), 0644); err != nil {
+			return err
+		}
+		r.written[highlightsRel] = struct{}{}
+	} else {
+		if err := os.Remove(highlightsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -59,10 +76,10 @@ func (r *jekyllRenderer) Render(b store.Bookmark, html []byte) error {
 		category = labels[0]
 	}
 
-	postDir := filepath.Join(r.opts.OutputDir, "_posts")
+	postDirRel := "_posts"
 	if r.opts.ByYear {
-		postDir = filepath.Join(postDir, year)
-		if err := os.MkdirAll(postDir, 0755); err != nil {
+		postDirRel = filepath.Join(postDirRel, year)
+		if err := os.MkdirAll(filepath.Join(r.opts.OutputDir, postDirRel), 0755); err != nil {
 			return err
 		}
 	}
@@ -87,26 +104,45 @@ func (r *jekyllRenderer) Render(b store.Bookmark, html []byte) error {
 		buf.WriteString(escapeLiquidRaw(string(html)))
 		buf.WriteString("\n{% endraw %}\n")
 	}
-	if err := writeIfChanged(filepath.Join(postDir, ymd+"-"+b.ID+".html"), buf.Bytes(), 0644); err != nil {
+	postRel := filepath.ToSlash(filepath.Join(postDirRel, ymd+"-"+b.ID+".html"))
+	if err := writeIfChanged(filepath.Join(r.opts.OutputDir, filepath.FromSlash(postRel)), buf.Bytes(), 0644); err != nil {
 		return err
 	}
+	r.written[postRel] = struct{}{}
 
 	if len(html) > 0 {
-		mirrorDir := filepath.Join(r.opts.OutputDir, "_mirror")
+		mirrorDirRel := "_mirror"
 		if r.opts.ByYear {
-			mirrorDir = filepath.Join(mirrorDir, year)
-			if err := os.MkdirAll(mirrorDir, 0755); err != nil {
+			mirrorDirRel = filepath.Join(mirrorDirRel, year)
+			if err := os.MkdirAll(filepath.Join(r.opts.OutputDir, mirrorDirRel), 0755); err != nil {
 				return err
 			}
 		}
-		if err := writeIfChanged(filepath.Join(mirrorDir, b.ID+".html"), html, 0644); err != nil {
+		mirrorRel := filepath.ToSlash(filepath.Join(mirrorDirRel, b.ID+".html"))
+		if err := writeIfChanged(filepath.Join(r.opts.OutputDir, filepath.FromSlash(mirrorRel)), html, 0644); err != nil {
 			return err
 		}
+		r.written[mirrorRel] = struct{}{}
 	}
 
 	return nil
 }
 
 func (r *jekyllRenderer) Finalize() error {
-	return nil
+	if err := removeStaleFromManifest(r.opts.OutputDir, r.written); err != nil {
+		return err
+	}
+	if err := sweepStaleFiles(r.opts.OutputDir, "_posts", r.renderedIDs, r.written, matchDatePrefixedHTML); err != nil {
+		return err
+	}
+	if err := sweepStaleFiles(r.opts.OutputDir, "_mirror", r.renderedIDs, r.written, matchIDHTML); err != nil {
+		return err
+	}
+	if err := removeEmptyYearDirs(r.opts.OutputDir, "_posts"); err != nil {
+		return err
+	}
+	if err := removeEmptyYearDirs(r.opts.OutputDir, "_mirror"); err != nil {
+		return err
+	}
+	return saveManifest(r.opts.OutputDir, r.written)
 }

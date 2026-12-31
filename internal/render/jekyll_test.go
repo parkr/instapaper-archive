@@ -202,3 +202,177 @@ func TestJekyllIdempotencyAndInvalidID(t *testing.T) {
 		}
 	}
 }
+
+func assertExists(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected %s to exist: %v", path, err)
+	}
+}
+
+func assertNotExists(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to exist, got err=%v", path, err)
+	}
+}
+
+func TestJekyllDeletedHighlightsRemoved(t *testing.T) {
+	outDir := t.TempDir()
+	b := store.Bookmark{
+		ID:         "10",
+		Title:      "With highlight",
+		SavedAt:    time.Date(2024, 1, 5, 12, 0, 0, 0, time.UTC).Unix(),
+		Highlights: []store.Highlight{{ID: 1, Text: "remember me"}},
+	}
+
+	r1 := newJekyll(Options{OutputDir: outDir})
+	if err := r1.Preflight(); err != nil {
+		t.Fatalf("Preflight 1: %v", err)
+	}
+	if err := r1.Render(b, []byte("<p>body</p>")); err != nil {
+		t.Fatalf("Render 1: %v", err)
+	}
+	if err := r1.Finalize(); err != nil {
+		t.Fatalf("Finalize 1: %v", err)
+	}
+	hlPath := filepath.Join(outDir, "_data", "10.highlights.json")
+	assertExists(t, hlPath)
+
+	b.Highlights = nil
+	r2 := newJekyll(Options{OutputDir: outDir})
+	if err := r2.Preflight(); err != nil {
+		t.Fatalf("Preflight 2: %v", err)
+	}
+	if err := r2.Render(b, []byte("<p>body</p>")); err != nil {
+		t.Fatalf("Render 2: %v", err)
+	}
+	if err := r2.Finalize(); err != nil {
+		t.Fatalf("Finalize 2: %v", err)
+	}
+	assertNotExists(t, hlPath)
+
+	metaData, err := os.ReadFile(filepath.Join(outDir, "_data", "10.json"))
+	if err != nil {
+		t.Fatalf("ReadFile meta: %v", err)
+	}
+	if strings.Contains(string(metaData), "remember me") {
+		t.Fatalf("metadata JSON still contains deleted highlight:\n%s", metaData)
+	}
+}
+
+func TestJekyllStaleCleanup(t *testing.T) {
+	storeDir := t.TempDir()
+	st := store.New(storeDir)
+	outDir := t.TempDir()
+
+	// Seed hand-written files that must never be deleted.
+	if err := os.MkdirAll(filepath.Join(outDir, "_posts"), 0755); err != nil {
+		t.Fatalf("MkdirAll _posts: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(outDir, "_mirror"), 0755); err != nil {
+		t.Fatalf("MkdirAll _mirror: %v", err)
+	}
+	handwrittenPost := filepath.Join(outDir, "_posts", "2020-01-01-handwritten.md")
+	handwrittenOther := filepath.Join(outDir, "_posts", "2020-01-01-other.html")
+	handwrittenMirror := filepath.Join(outDir, "_mirror", "handwritten.html")
+	for _, f := range []string{handwrittenPost, handwrittenOther, handwrittenMirror} {
+		if err := os.WriteFile(f, []byte("manual"), 0644); err != nil {
+			t.Fatalf("WriteFile %s: %v", f, err)
+		}
+	}
+
+	// Place pre-manifest stale files for bookmark 9.
+	preManifestPost := filepath.Join(outDir, "_posts", "2023-11-14-9.html")
+	if err := os.WriteFile(preManifestPost, []byte("old"), 0644); err != nil {
+		t.Fatalf("WriteFile pre-manifest post: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(outDir, "_mirror", "2023"), 0755); err != nil {
+		t.Fatalf("MkdirAll _mirror/2023: %v", err)
+	}
+	preManifestMirror := filepath.Join(outDir, "_mirror", "2023", "9.html")
+	if err := os.WriteFile(preManifestMirror, []byte("old mirror"), 0644); err != nil {
+		t.Fatalf("WriteFile pre-manifest mirror: %v", err)
+	}
+
+	b := store.Bookmark{
+		ID:         "9",
+		Title:      "Shift",
+		SavedAt:    time.Date(2023, 11, 16, 0, 30, 0, 0, time.UTC).Unix(),
+		Highlights: []store.Highlight{{ID: 1, Text: "note"}},
+	}
+	if _, err := st.WriteMetadata(b); err != nil {
+		t.Fatalf("WriteMetadata: %v", err)
+	}
+	if _, err := st.WriteHTMLOnce(b.ID, []byte("<p>body</p>")); err != nil {
+		t.Fatalf("WriteHTMLOnce: %v", err)
+	}
+
+	renderOnce := func(byYear bool) {
+		t.Helper()
+		r, err := New("jekyll", Options{OutputDir: outDir, ByYear: byYear})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := RenderStore(st, r); err != nil {
+			t.Fatalf("RenderStore: %v", err)
+		}
+	}
+
+	// 1. First render sweeps pre-manifest stale files.
+	renderOnce(false)
+	assertNotExists(t, preManifestPost)
+	assertNotExists(t, preManifestMirror)
+	assertNotExists(t, filepath.Join(outDir, "_mirror", "2023"))
+	assertExists(t, filepath.Join(outDir, "_posts", "2023-11-16-9.html"))
+	assertExists(t, filepath.Join(outDir, "_mirror", "9.html"))
+	assertExists(t, filepath.Join(outDir, "_data", "9.json"))
+	assertExists(t, filepath.Join(outDir, "_data", "9.highlights.json"))
+
+	// 2. Shift SavedAt across midnight UTC -> old post removed.
+	b.SavedAt = time.Date(2023, 11, 17, 0, 30, 0, 0, time.UTC).Unix()
+	if _, err := st.WriteMetadata(b); err != nil {
+		t.Fatalf("WriteMetadata shifted: %v", err)
+	}
+	renderOnce(false)
+	assertNotExists(t, filepath.Join(outDir, "_posts", "2023-11-16-9.html"))
+	assertExists(t, filepath.Join(outDir, "_posts", "2023-11-17-9.html"))
+
+	// 3. Switch to by-year -> flat post and mirror removed.
+	renderOnce(true)
+	assertNotExists(t, filepath.Join(outDir, "_posts", "2023-11-17-9.html"))
+	assertNotExists(t, filepath.Join(outDir, "_mirror", "9.html"))
+	assertExists(t, filepath.Join(outDir, "_posts", "2023", "2023-11-17-9.html"))
+	assertExists(t, filepath.Join(outDir, "_mirror", "2023", "9.html"))
+
+	// 4. Switch back to flat -> year post, year mirror, and empty year dirs removed.
+	renderOnce(false)
+	assertNotExists(t, filepath.Join(outDir, "_posts", "2023", "2023-11-17-9.html"))
+	assertNotExists(t, filepath.Join(outDir, "_mirror", "2023", "9.html"))
+	assertNotExists(t, filepath.Join(outDir, "_posts", "2023"))
+	assertNotExists(t, filepath.Join(outDir, "_mirror", "2023"))
+	assertExists(t, filepath.Join(outDir, "_posts", "2023-11-17-9.html"))
+	assertExists(t, filepath.Join(outDir, "_mirror", "9.html"))
+
+	// 5. Delete bookmark from store and re-render -> all generated files removed.
+	if err := os.Remove(filepath.Join(st.BookmarksDir(), "9.json")); err != nil {
+		t.Fatalf("Remove 9.json: %v", err)
+	}
+	if err := os.Remove(filepath.Join(st.BookmarksDir(), "9.html")); err != nil {
+		t.Fatalf("Remove 9.html: %v", err)
+	}
+	renderOnce(false)
+	for _, rel := range []string{
+		"_posts/2023-11-17-9.html",
+		"_mirror/9.html",
+		"_data/9.json",
+		"_data/9.highlights.json",
+	} {
+		assertNotExists(t, filepath.Join(outDir, rel))
+	}
+
+	// Hand-written files remain untouched throughout.
+	for _, f := range []string{handwrittenPost, handwrittenOther, handwrittenMirror} {
+		assertExists(t, f)
+	}
+}

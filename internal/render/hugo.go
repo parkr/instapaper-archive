@@ -11,14 +11,18 @@ import (
 )
 
 type hugoRenderer struct {
-	opts  Options
-	years map[string]struct{}
+	opts        Options
+	years       map[string]struct{}
+	written     map[string]struct{}
+	renderedIDs map[string]struct{}
 }
 
 func newHugo(opts Options) Renderer {
 	return &hugoRenderer{
-		opts:  opts,
-		years: make(map[string]struct{}),
+		opts:        opts,
+		years:       make(map[string]struct{}),
+		written:     make(map[string]struct{}),
+		renderedIDs: make(map[string]struct{}),
 	}
 }
 
@@ -38,23 +42,26 @@ func (r *hugoRenderer) Render(b store.Bookmark, html []byte) error {
 	if err := store.ValidateID(b.ID); err != nil {
 		return err
 	}
+	r.renderedIDs[b.ID] = struct{}{}
 
 	metaJSON, err := store.MarshalBookmark(b)
 	if err != nil {
 		return err
 	}
-	if err := writeIfChanged(filepath.Join(r.opts.OutputDir, "data", "bookmarks", b.ID+".json"), metaJSON, 0644); err != nil {
+	metaRel := filepath.ToSlash(filepath.Join("data", "bookmarks", b.ID+".json"))
+	if err := writeIfChanged(filepath.Join(r.opts.OutputDir, filepath.FromSlash(metaRel)), metaJSON, 0644); err != nil {
 		return err
 	}
+	r.written[metaRel] = struct{}{}
 
 	ymd, year, rfc3339 := bookmarkDate(b)
 	labels := folderLabels(b)
 
-	postDir := filepath.Join(r.opts.OutputDir, "content", "bookmarks")
+	postDirRel := filepath.Join("content", "bookmarks")
 	if r.opts.ByYear {
 		r.years[year] = struct{}{}
-		postDir = filepath.Join(postDir, year)
-		if err := os.MkdirAll(postDir, 0755); err != nil {
+		postDirRel = filepath.Join(postDirRel, year)
+		if err := os.MkdirAll(filepath.Join(r.opts.OutputDir, postDirRel), 0755); err != nil {
 			return err
 		}
 	}
@@ -93,31 +100,52 @@ func (r *hugoRenderer) Render(b store.Bookmark, html []byte) error {
 		buf.WriteByte('\n')
 	}
 
-	return writeIfChanged(filepath.Join(postDir, ymd+"-"+b.ID+".html"), buf.Bytes(), 0644)
+	postRel := filepath.ToSlash(filepath.Join(postDirRel, ymd+"-"+b.ID+".html"))
+	if err := writeIfChanged(filepath.Join(r.opts.OutputDir, filepath.FromSlash(postRel)), buf.Bytes(), 0644); err != nil {
+		return err
+	}
+	r.written[postRel] = struct{}{}
+	return nil
 }
 
 func (r *hugoRenderer) Finalize() error {
-	bookmarksDir := filepath.Join(r.opts.OutputDir, "content", "bookmarks")
+	bookmarksRel := filepath.Join("content", "bookmarks")
+	bookmarksDir := filepath.Join(r.opts.OutputDir, bookmarksRel)
+	rootIndexRel := filepath.ToSlash(filepath.Join(bookmarksRel, "_index.md"))
 	if err := writeIfChanged(filepath.Join(bookmarksDir, "_index.md"), []byte("---\ntitle: \"Bookmarks\"\n---\n"), 0644); err != nil {
 		return err
 	}
-	if !r.opts.ByYear {
-		return nil
-	}
-	years := make([]string, 0, len(r.years))
-	for y := range r.years {
-		years = append(years, y)
-	}
-	sort.Strings(years)
-	for _, y := range years {
-		yearDir := filepath.Join(bookmarksDir, y)
-		if err := os.MkdirAll(yearDir, 0755); err != nil {
-			return err
+	r.written[rootIndexRel] = struct{}{}
+
+	if r.opts.ByYear {
+		years := make([]string, 0, len(r.years))
+		for y := range r.years {
+			years = append(years, y)
 		}
-		content := "---\ntitle: " + yamlString(y) + "\n---\n"
-		if err := writeIfChanged(filepath.Join(yearDir, "_index.md"), []byte(content), 0644); err != nil {
-			return err
+		sort.Strings(years)
+		for _, y := range years {
+			yearDir := filepath.Join(bookmarksDir, y)
+			if err := os.MkdirAll(yearDir, 0755); err != nil {
+				return err
+			}
+			content := "---\ntitle: " + yamlString(y) + "\n---\n"
+			idxRel := filepath.ToSlash(filepath.Join(bookmarksRel, y, "_index.md"))
+			if err := writeIfChanged(filepath.Join(yearDir, "_index.md"), []byte(content), 0644); err != nil {
+				return err
+			}
+			r.written[idxRel] = struct{}{}
 		}
 	}
-	return nil
+
+	bookmarksBase := filepath.ToSlash(bookmarksRel)
+	if err := removeStaleFromManifest(r.opts.OutputDir, r.written); err != nil {
+		return err
+	}
+	if err := sweepStaleFiles(r.opts.OutputDir, bookmarksBase, r.renderedIDs, r.written, matchDatePrefixedHTML); err != nil {
+		return err
+	}
+	if err := removeEmptyYearDirs(r.opts.OutputDir, bookmarksBase); err != nil {
+		return err
+	}
+	return saveManifest(r.opts.OutputDir, r.written)
 }

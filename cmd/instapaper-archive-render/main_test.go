@@ -140,3 +140,53 @@ func TestRunUnsupportedFormat(t *testing.T) {
 		t.Fatalf("expected empty stdout, got %q", stdout.String())
 	}
 }
+
+func TestRunMissingAndEmptyStore(t *testing.T) {
+	t.Run("missing -from dir returns error and does not create -to", func(t *testing.T) {
+		fromDir := filepath.Join(t.TempDir(), "missing")
+		toDir := filepath.Join(t.TempDir(), "out")
+		var stdout, stderr bytes.Buffer
+
+		err := run([]string{"-from", fromDir, "-to", toDir, "-format=jekyll"}, &stdout, &stderr)
+		if err == nil {
+			t.Fatal("expected error for missing -from directory, got nil")
+		}
+		if _, statErr := os.Stat(toDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected -to not to be created, got err=%v", statErr)
+		}
+	})
+
+	t.Run("unmigrated v1 dir without bookmarks returns error and does not create -to", func(t *testing.T) {
+		fromDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fromDir, "index.html"), []byte("v1"), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		toDir := filepath.Join(t.TempDir(), "out")
+		var stdout, stderr bytes.Buffer
+
+		err := run([]string{"-from", fromDir, "-to", toDir, "-format=hugo"}, &stdout, &stderr)
+		if err == nil {
+			t.Fatal("expected error for -from without bookmarks/, got nil")
+		}
+		if _, statErr := os.Stat(toDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected -to not to be created, got err=%v", statErr)
+		}
+	})
+
+	t.Run("existing empty bookmarks dir succeeds with 0", func(t *testing.T) {
+		fromDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(fromDir, "bookmarks"), 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		toDir := filepath.Join(t.TempDir(), "out")
+		var stdout, stderr bytes.Buffer
+
+		if err := run([]string{"-from", fromDir, "-to", toDir, "-format=jekyll"}, &stdout, &stderr); err != nil {
+			t.Fatalf("run() unexpected error: %v", err)
+		}
+		want := fmt.Sprintf("Rendered 0 bookmarks as jekyll to %s\n", toDir)
+		if stdout.String() != want {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+		}
+	})
+}
