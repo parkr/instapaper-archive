@@ -154,9 +154,14 @@ func TestMigrateV1ConflictsAndOverwrite(t *testing.T) {
 	writeFile(t, filepath.Join(from, "_data", "42.json"), `{
   "Bookmark": {
     "bookmark_id": 42,
-    "Title": "New Title",
+    "Title": "Old v1 Title",
     "URL": "https://example.com/42",
     "Time": 1700000000
+  },
+  "BookmarkExportMeta": {
+    "URL": "https://example.com/42",
+    "Selection": "v1 selection",
+    "Timestamp": "1700000042"
   }
 }`)
 	writeFile(t, filepath.Join(from, "_mirror", "42.html"), "<p>new html</p>")
@@ -188,15 +193,15 @@ func TestMigrateV1ConflictsAndOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Title != "Existing Title" {
-		t.Fatalf("expected destination metadata to be preserved, got %q", got.Title)
+	if got.Title != "Existing Title" || got.Selection != "" {
+		t.Fatalf("expected destination metadata to be preserved, got %+v", got)
 	}
 	gotHTML, ok, err := st.ReadHTML("42")
 	if err != nil || !ok || string(gotHTML) != "<p>existing html</p>" {
 		t.Fatalf("expected destination HTML to be preserved, got ok=%v err=%v html=%q", ok, err, string(gotHTML))
 	}
 
-	// Overwrite: true updates destination.
+	// Overwrite: true merges metadata (keeping existing non-empty fields) and replaces HTML.
 	rep2, err := migrateV1(options{FromDir: from, ToDir: to, Overwrite: true})
 	if err != nil {
 		t.Fatalf("migrateV1 overwrite failed: %v", err)
@@ -208,8 +213,14 @@ func TestMigrateV1ConflictsAndOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Title != "New Title" {
-		t.Fatalf("expected updated metadata, got %q", got.Title)
+	if got.Title != "Existing Title" {
+		t.Fatalf("expected existing Title to be preserved on overwrite merge, got %q", got.Title)
+	}
+	if got.Selection != "v1 selection" {
+		t.Fatalf("expected empty Selection to be filled from v1, got %q", got.Selection)
+	}
+	if got.SavedAt != 1700000042 {
+		t.Fatalf("expected exact CSV SavedAt 1700000042 within 300s, got %d", got.SavedAt)
 	}
 	gotHTML, ok, err = st.ReadHTML("42")
 	if err != nil || !ok || string(gotHTML) != "<p>new html</p>" {
@@ -367,7 +378,7 @@ func TestMigrateV1DeduplicatesSyntheticIntoNumeric(t *testing.T) {
 	if b.SavedAt != 1700000123 {
 		t.Fatalf("expected exact CSV SavedAt 1700000123, got %d", b.SavedAt)
 	}
-	wantFolders := []store.Folder{{Title: "Archive"}, {Title: "Favorites"}}
+	wantFolders := []store.Folder{{Title: "Favorites"}, {Title: "Archive", Slug: "archive"}}
 	if !reflect.DeepEqual(b.Folders, wantFolders) {
 		t.Fatalf("expected folders %+v, got %+v", wantFolders, b.Folders)
 	}
@@ -448,5 +459,403 @@ func TestMigrateV1MissingDataDir(t *testing.T) {
 	_, err := migrateV1(options{FromDir: from, ToDir: to})
 	if err == nil {
 		t.Fatal("expected error when _data/ does not exist")
+	}
+}
+
+func TestMigrateV1FolderNormalization(t *testing.T) {
+	from := t.TempDir()
+	to := t.TempDir()
+
+	// API-only starred record -> Starred: true, empty Folders.
+	writeFile(t, filepath.Join(from, "_data", "1.json"), `{
+  "Bookmark": {
+    "bookmark_id": 1,
+    "URL": "https://example.com/1",
+    "Starred": "1"
+  },
+  "ContainingFolder": "starred"
+}`)
+	// API-only "unread" -> {Title: "Unread", Slug: "unread"}.
+	writeFile(t, filepath.Join(from, "_data", "2.json"), `{
+  "Bookmark": {
+    "bookmark_id": 2,
+    "URL": "https://example.com/2"
+  },
+  "ContainingFolder": "unread"
+}`)
+	// API-only custom slug "reading-list" -> {Slug: "reading-list"} (empty Title).
+	writeFile(t, filepath.Join(from, "_data", "3.json"), `{
+  "Bookmark": {
+    "bookmark_id": 3,
+    "URL": "https://example.com/3"
+  },
+  "ContainingFolder": "reading-list"
+}`)
+	// API-only "archive" -> {Title: "Archive", Slug: "archive"}.
+	writeFile(t, filepath.Join(from, "_data", "4.json"), `{
+  "Bookmark": {
+    "bookmark_id": 4,
+    "URL": "https://example.com/4"
+  },
+  "ContainingFolder": "archive"
+}`)
+	// CSV record with trimmed/mixed-case "Starred" pseudo-folder -> Starred: true, empty Folders.
+	writeFile(t, filepath.Join(from, "_data", "5.json"), `{
+  "BookmarkExportMeta": {
+    "URL": "https://example.com/5",
+    "Folder": "  Starred  "
+  },
+  "ContainingFolder": "STARRED"
+}`)
+	// CSV record with case-insensitive builtin folder names.
+	writeFile(t, filepath.Join(from, "_data", "6.json"), `{
+  "BookmarkExportMeta": {
+    "URL": "https://example.com/6",
+    "Folder": "UNREAD"
+  },
+  "ContainingFolder": "Archive"
+}`)
+
+	if _, err := migrateV1(options{FromDir: from, ToDir: to}); err != nil {
+		t.Fatalf("migrateV1 failed: %v", err)
+	}
+
+	st := store.New(to)
+
+	b1, err := st.ReadMetadata("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b1.Starred || len(b1.Folders) != 0 {
+		t.Fatalf("record 1: expected Starred=true and empty Folders, got Starred=%v Folders=%+v", b1.Starred, b1.Folders)
+	}
+
+	b2, err := st.ReadMetadata("2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := []store.Folder{{Title: "Unread", Slug: "unread"}}
+	if !reflect.DeepEqual(b2.Folders, want2) {
+		t.Fatalf("record 2: expected Folders=%+v, got %+v", want2, b2.Folders)
+	}
+
+	b3, err := st.ReadMetadata("3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want3 := []store.Folder{{Slug: "reading-list"}}
+	if !reflect.DeepEqual(b3.Folders, want3) {
+		t.Fatalf("record 3: expected Folders=%+v, got %+v", want3, b3.Folders)
+	}
+
+	b4, err := st.ReadMetadata("4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want4 := []store.Folder{{Title: "Archive", Slug: "archive"}}
+	if !reflect.DeepEqual(b4.Folders, want4) {
+		t.Fatalf("record 4: expected Folders=%+v, got %+v", want4, b4.Folders)
+	}
+
+	b5, err := st.ReadMetadata(store.URLHashID("https://example.com/5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b5.Starred || len(b5.Folders) != 0 {
+		t.Fatalf("record 5: expected Starred=true and empty Folders, got Starred=%v Folders=%+v", b5.Starred, b5.Folders)
+	}
+
+	b6, err := st.ReadMetadata(store.URLHashID("https://example.com/6"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want6 := []store.Folder{{Title: "Archive", Slug: "archive"}, {Title: "Unread", Slug: "unread"}}
+	if !reflect.DeepEqual(b6.Folders, want6) {
+		t.Fatalf("record 6: expected Folders=%+v, got %+v", want6, b6.Folders)
+	}
+}
+
+func TestMigrateV1DeduplicatesSyntheticAgainstDestination(t *testing.T) {
+	sharedURL := "https://example.com/already-in-dest"
+	synID := store.URLHashID(sharedURL)
+
+	cases := []struct {
+		name      string
+		dryRun    bool
+		overwrite bool
+	}{
+		{name: "normal", dryRun: false, overwrite: false},
+		{name: "dry-run", dryRun: true, overwrite: false},
+		{name: "overwrite", dryRun: false, overwrite: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			from := t.TempDir()
+			to := t.TempDir()
+
+			st := store.New(to)
+			destBM := store.Bookmark{
+				ID:         "9",
+				BookmarkID: 9,
+				URL:        sharedURL,
+				Title:      "Fetched Title",
+				SavedAt:    1700000000,
+				Folders:    []store.Folder{{Title: "Tech", Slug: "tech"}},
+			}
+			if _, err := st.WriteMetadata(destBM); err != nil {
+				t.Fatal(err)
+			}
+
+			writeFile(t, filepath.Join(from, "_data", synID+".json"), `{
+  "BookmarkExportMeta": {
+    "URL": "`+sharedURL+`",
+    "Title": "CSV Title",
+    "Selection": "v1 selection excerpt",
+    "Folder": "Favorites",
+    "Timestamp": "1700000042",
+    "Hash": "`+synID+`"
+  }
+}`)
+			writeFile(t, filepath.Join(from, "_mirror", synID+".html"), "<p>v1 html</p>")
+
+			var logBuf bytes.Buffer
+			rep, err := migrateV1(options{
+				FromDir:   from,
+				ToDir:     to,
+				DryRun:    tc.dryRun,
+				Overwrite: tc.overwrite,
+				LogOut:    &logBuf,
+			})
+			if err != nil {
+				t.Fatalf("migrateV1 failed: %v", err)
+			}
+			if rep.Merged != 1 || rep.Conflicts != 0 || rep.MetadataWritten != 1 || rep.HTMLWritten != 1 {
+				t.Fatalf("unexpected report: %+v", rep)
+			}
+			if !strings.Contains(logBuf.String(), synID) || !strings.Contains(logBuf.String(), "9") {
+				t.Fatalf("expected merge log to mention %s and 9, got %q", synID, logBuf.String())
+			}
+
+			if _, err := os.Stat(filepath.Join(st.BookmarksDir(), synID+".json")); !os.IsNotExist(err) {
+				t.Fatalf("expected no synthetic json file, stat err=%v", err)
+			}
+			if _, err := os.Stat(filepath.Join(st.BookmarksDir(), synID+".html")); !os.IsNotExist(err) {
+				t.Fatalf("expected no synthetic html file, stat err=%v", err)
+			}
+
+			got, err := st.ReadMetadata("9")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.dryRun {
+				if got.Selection != "" {
+					t.Fatalf("dry-run modified 9.json Selection to %q", got.Selection)
+				}
+				if ok, _ := st.HasHTML("9"); ok {
+					t.Fatalf("dry-run unexpectedly created 9.html")
+				}
+				return
+			}
+
+			if got.Title != "Fetched Title" {
+				t.Fatalf("expected existing Title preserved, got %q", got.Title)
+			}
+			if got.Selection != "v1 selection excerpt" {
+				t.Fatalf("expected 9.json to receive v1 Selection, got %q", got.Selection)
+			}
+			if got.SavedAt != 1700000042 {
+				t.Fatalf("expected exact CSV SavedAt 1700000042, got %d", got.SavedAt)
+			}
+			wantFolders := []store.Folder{{Title: "Favorites"}, {Title: "Tech", Slug: "tech"}}
+			if !reflect.DeepEqual(got.Folders, wantFolders) {
+				t.Fatalf("expected folders %+v, got %+v", wantFolders, got.Folders)
+			}
+			html, ok, err := st.ReadHTML("9")
+			if err != nil || !ok || string(html) != "<p>v1 html</p>" {
+				t.Fatalf("expected HTML routed to 9.html, got ok=%v err=%v html=%q", ok, err, string(html))
+			}
+
+			// Re-run should be idempotent.
+			rep2, err := migrateV1(options{
+				FromDir:   from,
+				ToDir:     to,
+				DryRun:    false,
+				Overwrite: tc.overwrite,
+			})
+			if err != nil {
+				t.Fatalf("second migrateV1 failed: %v", err)
+			}
+			if rep2.Merged != 1 || rep2.MetadataWritten != 0 || rep2.MetadataUnchanged != 1 || rep2.HTMLWritten != 0 || rep2.HTMLUnchanged != 1 || rep2.Conflicts != 0 {
+				t.Fatalf("expected idempotent second run, got %+v", rep2)
+			}
+		})
+	}
+}
+
+func TestMigrateV1OverwriteMergesPreservingFetchedData(t *testing.T) {
+	from := t.TempDir()
+	to := t.TempDir()
+
+	writeFile(t, filepath.Join(from, "_data", "77.json"), `{
+  "Bookmark": {
+    "bookmark_id": 77,
+    "Title": "Original v1 Title",
+    "Description": "v1 description",
+    "URL": "https://example.com/77",
+    "Time": 1700000000,
+    "Hash": "v1hash",
+    "private_source": "v1-src"
+  },
+  "BookmarkExportMeta": {
+    "URL": "https://example.com/77",
+    "Selection": "v1 selection",
+    "Folder": "Tech",
+    "Timestamp": "1700000042"
+  }
+}`)
+	writeFile(t, filepath.Join(from, "_data", "77.highlights.json"), `[
+  {
+    "highlight_id": 10,
+    "bookmark_id": 77,
+    "Text": "v1 highlight",
+    "Note": "v1 note",
+    "Time": 1700000100,
+    "Position": 0
+  },
+  {
+    "highlight_id": 0,
+    "bookmark_id": 77,
+    "Text": "unnumbered quote",
+    "Note": "same note",
+    "Time": 1700000110,
+    "Position": 1
+  }
+]`)
+
+	// Step 1: initial migration.
+	if _, err := migrateV1(options{FromDir: from, ToDir: to}); err != nil {
+		t.Fatalf("initial migrateV1 failed: %v", err)
+	}
+
+	// Step 2: simulate a subsequent v2 fetch updating fields, adding a highlight, and attaching a folder slug.
+	st := store.New(to)
+	fetched, err := st.ReadMetadata("77")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetched.Title = "Updated Fetched Title"
+	fetched.Selection = "" // empty so v1 selection is preserved/backfilled
+	fetched.Progress = 0.75
+	fetched.ProgressTimestamp = 1700005000
+	fetched.Starred = true
+	fetched.Folders = append(fetched.Folders, store.Folder{Title: "Tech", Slug: "tech"})
+	fetched.Highlights = []store.Highlight{
+		{ID: 10, Text: "v1 highlight (edited)", Note: "edited note", Time: 1700000100, Position: 0},
+		{ID: 0, Text: "unnumbered quote", Note: "same note", Time: 1700009999, Position: 1},
+		{ID: 20, Text: "newly fetched highlight", Note: "fresh", Time: 1700006000, Position: 2},
+	}
+	if _, err := st.WriteMetadata(fetched); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 3: re-run migrate with -overwrite; fetched data must be preserved and v1 fields intact.
+	rep, err := migrateV1(options{FromDir: from, ToDir: to, Overwrite: true})
+	if err != nil {
+		t.Fatalf("overwrite migrateV1 failed: %v", err)
+	}
+	if rep.Conflicts != 0 || rep.MetadataWritten != 1 {
+		t.Fatalf("expected 0 conflicts and 1 merged write, got %+v", rep)
+	}
+
+	got, err := st.ReadMetadata("77")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Updated Fetched Title" {
+		t.Fatalf("expected fetched Title preserved, got %q", got.Title)
+	}
+	if got.Description != "v1 description" || got.Selection != "v1 selection" || got.Hash != "v1hash" || got.PrivateSource != "v1-src" {
+		t.Fatalf("expected v1 fields preserved/filled, got %+v", got)
+	}
+	if !got.Starred || got.Progress != 0.75 || got.ProgressTimestamp != 1700005000 {
+		t.Fatalf("expected fetched Starred/Progress preserved, got %+v", got)
+	}
+	wantFolders := []store.Folder{{Title: "Tech", Slug: "tech"}}
+	if !reflect.DeepEqual(got.Folders, wantFolders) {
+		t.Fatalf("expected fetched folder slug preserved, got %+v", got.Folders)
+	}
+	wantHighlights := []store.Highlight{
+		{ID: 10, Text: "v1 highlight (edited)", Note: "edited note", Time: 1700000100, Position: 0},
+		{ID: 0, Text: "unnumbered quote", Note: "same note", Time: 1700009999, Position: 1},
+		{ID: 20, Text: "newly fetched highlight", Note: "fresh", Time: 1700006000, Position: 2},
+	}
+	if !reflect.DeepEqual(got.Highlights, wantHighlights) {
+		t.Fatalf("expected fetched highlights preserved and deduped:\ngot:  %+v\nwant: %+v", got.Highlights, wantHighlights)
+	}
+}
+
+func TestMigrateV1TwoSyntheticRecordsTargetingSameDestinationID(t *testing.T) {
+	sharedURL := "https://example.com/multi-syn"
+	from := t.TempDir()
+	to := t.TempDir()
+
+	st := store.New(to)
+	if _, err := st.WriteMetadata(store.Bookmark{
+		ID:         "12",
+		BookmarkID: 12,
+		URL:        sharedURL,
+		Title:      "Dest Title",
+		SavedAt:    1700000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(from, "_data", "syn-a.json"), `{
+  "BookmarkExportMeta": {
+    "URL": "`+sharedURL+`",
+    "Selection": "first selection",
+    "Folder": "Folder A"
+  }
+}`)
+	writeFile(t, filepath.Join(from, "_data", "syn-b.json"), `{
+  "Bookmark": {
+    "URL": "`+sharedURL+`",
+    "Description": "second description"
+  },
+  "BookmarkExportMeta": {
+    "URL": "`+sharedURL+`",
+    "Folder": "Folder B"
+  }
+}`)
+	writeFile(t, filepath.Join(from, "_mirror", "syn-b.html"), "<p>from syn-b</p>")
+
+	rep, err := migrateV1(options{FromDir: from, ToDir: to})
+	if err != nil {
+		t.Fatalf("migrateV1 failed: %v", err)
+	}
+	if rep.Merged != 2 || rep.MetadataWritten != 1 || rep.HTMLWritten != 1 || rep.Conflicts != 0 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+
+	got, err := st.ReadMetadata("12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Dest Title" || got.Selection != "first selection" || got.Description != "second description" {
+		t.Fatalf("unexpected merged bookmark: %+v", got)
+	}
+	wantFolders := []store.Folder{{Title: "Folder A"}, {Title: "Folder B"}}
+	if !reflect.DeepEqual(got.Folders, wantFolders) {
+		t.Fatalf("expected folders %+v, got %+v", wantFolders, got.Folders)
+	}
+	html, ok, err := st.ReadHTML("12")
+	if err != nil || !ok || string(html) != "<p>from syn-b</p>" {
+		t.Fatalf("expected html from syn-b, got ok=%v err=%v html=%q", ok, err, string(html))
+	}
+	for _, bad := range []string{"syn-a.json", "syn-b.json", "syn-b.html"} {
+		if _, err := os.Stat(filepath.Join(st.BookmarksDir(), bad)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s not to be written, stat err=%v", bad, err)
+		}
 	}
 }

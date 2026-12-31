@@ -10,7 +10,7 @@ func main() {
 	fromDir := flag.String("from", "", "path to existing v1 Jekyll archive directory containing _data/ and optional _mirror/")
 	toDir := flag.String("to", "", "path to target v2 canonical store directory")
 	dryRun := flag.Bool("dry-run", false, "compute and print migration summary without creating directories or writing files")
-	overwrite := flag.Bool("overwrite", false, "overwrite differing existing files (still refuses to overwrite newer schema_version)")
+	overwrite := flag.Bool("overwrite", false, "merge differing existing metadata (preserving newer fetched fields) and replace differing HTML files (still refuses newer schema_version)")
 	flag.Parse()
 
 	if *fromDir == "" {
@@ -53,7 +53,7 @@ func main() {
 	)
 
 	if rep.Conflicts > 0 && !*overwrite {
-		fmt.Fprintf(os.Stderr, "error: %d conflict(s) detected; re-run with -overwrite to replace differing files\n", rep.Conflicts)
+		fmt.Fprintf(os.Stderr, "error: %d conflict(s) detected; re-run with -overwrite to merge differing metadata (preserving newer fetched fields) and replace differing HTML files\n", rep.Conflicts)
 		os.Exit(1)
 	}
 }

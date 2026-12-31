@@ -54,6 +54,7 @@ type migratedRecord struct {
 	html            []byte
 	hasExactCSVTime bool
 	stem            string
+	mergedIntoDest  bool
 }
 
 func migrateV1(opts options) (report, error) {
@@ -175,11 +176,20 @@ func migrateV1(opts options) (report, error) {
 
 	records = deduplicateByURL(records, logOut, &rep)
 
+	st := store.New(opts.ToDir)
+	destURLIndex, err := st.URLIndex()
+	if err != nil {
+		return rep, err
+	}
+	records, err = deduplicateAgainstDestination(st, records, destURLIndex, logOut, &rep)
+	if err != nil {
+		return rep, err
+	}
+
 	sort.Slice(records, func(i, j int) bool {
 		return records[i].bookmark.ID < records[j].bookmark.ID
 	})
 
-	st := store.New(opts.ToDir)
 	for _, rec := range records {
 		if opts.DryRun {
 			if err := dryRunWriteRecord(st, rec, opts.Overwrite, logOut, &rep); err != nil {
@@ -302,11 +312,12 @@ func convertV1Record(stem string, v1 v1BookmarkData, v1Highlights []instapaper.H
 		b.SavedAt = int64(v1.Bookmark.Time)
 	}
 
+	isSlug := v1.BookmarkExportMeta == nil
 	if v1.ContainingFolder != "" {
-		b.Folders = append(b.Folders, store.Folder{Title: v1.ContainingFolder})
+		applyV1Folder(&b, v1.ContainingFolder, isSlug)
 	}
 	if v1.BookmarkExportMeta != nil && v1.BookmarkExportMeta.Folder != "" {
-		b.Folders = append(b.Folders, store.Folder{Title: v1.BookmarkExportMeta.Folder})
+		applyV1Folder(&b, v1.BookmarkExportMeta.Folder, false)
 	}
 
 	if len(v1Highlights) > 0 {
@@ -327,6 +338,29 @@ func convertV1Record(stem string, v1 v1BookmarkData, v1Highlights []instapaper.H
 	}
 
 	return b.Normalized(), hasExactCSVTime, nil
+}
+
+func applyV1Folder(b *store.Bookmark, raw string, isSlug bool) {
+	f := strings.TrimSpace(raw)
+	if f == "" {
+		return
+	}
+	switch strings.ToLower(f) {
+	case "starred":
+		b.Starred = true
+		return
+	case "unread":
+		b.Folders = append(b.Folders, store.Folder{Title: "Unread", Slug: "unread"})
+		return
+	case "archive":
+		b.Folders = append(b.Folders, store.Folder{Title: "Archive", Slug: "archive"})
+		return
+	}
+	if isSlug {
+		b.Folders = append(b.Folders, store.Folder{Slug: f})
+	} else {
+		b.Folders = append(b.Folders, store.Folder{Title: f})
+	}
 }
 
 func parseHighlightTime(n json.Number) (int64, error) {
@@ -406,6 +440,139 @@ func deduplicateByURL(records []migratedRecord, logOut io.Writer, rep *report) [
 	return out
 }
 
+func deduplicateAgainstDestination(st *store.Store, records []migratedRecord, destURLIndex map[string]string, logOut io.Writer, rep *report) ([]migratedRecord, error) {
+	if len(destURLIndex) == 0 {
+		return records, nil
+	}
+
+	destCache := make(map[string]store.Bookmark)
+	out := make([]migratedRecord, 0, len(records))
+	outByID := make(map[string]int, len(records))
+
+	for _, rec := range records {
+		targetRec := rec
+		if rec.bookmark.BookmarkID == 0 && rec.bookmark.URL != "" {
+			if destID, ok := destURLIndex[rec.bookmark.URL]; ok && destID != rec.bookmark.ID {
+				destBM, cached := destCache[destID]
+				if !cached {
+					var err error
+					destBM, err = st.ReadMetadata(destID)
+					if err != nil {
+						return nil, err
+					}
+					destCache[destID] = destBM
+				}
+				if destBM.BookmarkID > 0 {
+					mergedBM := mergeBookmarkIntoExisting(destBM, rec.bookmark, rec.hasExactCSVTime)
+					rep.Merged++
+					fmt.Fprintf(logOut, "merged synthetic bookmark %s into destination numeric bookmark %s for URL %s\n",
+						rec.bookmark.ID, destID, rec.bookmark.URL)
+
+					if idx, exists := outByID[destID]; exists {
+						out[idx].bookmark = mergeBookmarkIntoExisting(out[idx].bookmark, rec.bookmark, rec.hasExactCSVTime)
+						if out[idx].bookmark.BookmarkID == 0 {
+							out[idx].bookmark.BookmarkID = destBM.BookmarkID
+						}
+						if !out[idx].hasExactCSVTime && rec.hasExactCSVTime {
+							out[idx].hasExactCSVTime = true
+						}
+						if len(out[idx].html) == 0 && len(rec.html) > 0 {
+							out[idx].html = rec.html
+						}
+						out[idx].mergedIntoDest = true
+						continue
+					}
+
+					targetRec = migratedRecord{
+						bookmark:        mergedBM,
+						html:            rec.html,
+						hasExactCSVTime: rec.hasExactCSVTime,
+						stem:            destID,
+						mergedIntoDest:  true,
+					}
+				}
+			}
+		}
+
+		if idx, exists := outByID[targetRec.bookmark.ID]; exists {
+			if out[idx].mergedIntoDest {
+				out[idx].bookmark = mergeBookmarkIntoExisting(out[idx].bookmark, targetRec.bookmark, targetRec.hasExactCSVTime)
+			} else {
+				out[idx].bookmark = mergeBookmarkIntoExisting(targetRec.bookmark, out[idx].bookmark, out[idx].hasExactCSVTime)
+			}
+			if !out[idx].hasExactCSVTime && targetRec.hasExactCSVTime {
+				out[idx].hasExactCSVTime = true
+			}
+			if len(out[idx].html) == 0 && len(targetRec.html) > 0 {
+				out[idx].html = targetRec.html
+			}
+			if targetRec.mergedIntoDest {
+				out[idx].mergedIntoDest = true
+			}
+			continue
+		}
+
+		outByID[targetRec.bookmark.ID] = len(out)
+		out = append(out, targetRec)
+	}
+
+	return out, nil
+}
+
+func abs64(n int64) int64 {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+func mergeBookmarkIntoExisting(existing, incoming store.Bookmark, incomingHasExactCSVTime bool) store.Bookmark {
+	out := existing
+	if out.BookmarkID == 0 && incoming.BookmarkID > 0 {
+		out.BookmarkID = incoming.BookmarkID
+	}
+	if out.URL == "" && incoming.URL != "" {
+		out.URL = incoming.URL
+	}
+	if out.Title == "" && incoming.Title != "" {
+		out.Title = incoming.Title
+	}
+	if out.Description == "" && incoming.Description != "" {
+		out.Description = incoming.Description
+	}
+	if out.Selection == "" && incoming.Selection != "" {
+		out.Selection = incoming.Selection
+	}
+	if out.Hash == "" && incoming.Hash != "" {
+		out.Hash = incoming.Hash
+	}
+	if out.PrivateSource == "" && incoming.PrivateSource != "" {
+		out.PrivateSource = incoming.PrivateSource
+	}
+	if out.Progress == 0 && incoming.Progress != 0 {
+		out.Progress = incoming.Progress
+	}
+	if out.ProgressTimestamp == 0 && incoming.ProgressTimestamp != 0 {
+		out.ProgressTimestamp = incoming.ProgressTimestamp
+	}
+	out.Starred = out.Starred || incoming.Starred
+	if incoming.SavedAt > 0 {
+		if out.SavedAt == 0 || (incomingHasExactCSVTime && abs64(incoming.SavedAt-out.SavedAt) <= 300) {
+			out.SavedAt = incoming.SavedAt
+		}
+	}
+	if len(incoming.Folders) > 0 {
+		folders := make([]store.Folder, 0, len(out.Folders)+len(incoming.Folders))
+		folders = append(folders, out.Folders...)
+		folders = append(folders, incoming.Folders...)
+		out.Folders = folders
+	}
+	if len(incoming.Highlights) > 0 {
+		out.Highlights = mergeHighlights(out.Highlights, incoming.Highlights)
+	}
+	return out.Normalized()
+}
+
 func mergeInto(target *migratedRecord, syn migratedRecord) {
 	if target.bookmark.Selection == "" && syn.bookmark.Selection != "" {
 		target.bookmark.Selection = syn.bookmark.Selection
@@ -413,6 +580,22 @@ func mergeInto(target *migratedRecord, syn migratedRecord) {
 	if target.bookmark.Title == "" && syn.bookmark.Title != "" {
 		target.bookmark.Title = syn.bookmark.Title
 	}
+	if target.bookmark.Description == "" && syn.bookmark.Description != "" {
+		target.bookmark.Description = syn.bookmark.Description
+	}
+	if target.bookmark.Hash == "" && syn.bookmark.Hash != "" {
+		target.bookmark.Hash = syn.bookmark.Hash
+	}
+	if target.bookmark.PrivateSource == "" && syn.bookmark.PrivateSource != "" {
+		target.bookmark.PrivateSource = syn.bookmark.PrivateSource
+	}
+	if target.bookmark.Progress == 0 && syn.bookmark.Progress != 0 {
+		target.bookmark.Progress = syn.bookmark.Progress
+	}
+	if target.bookmark.ProgressTimestamp == 0 && syn.bookmark.ProgressTimestamp != 0 {
+		target.bookmark.ProgressTimestamp = syn.bookmark.ProgressTimestamp
+	}
+	target.bookmark.Starred = target.bookmark.Starred || syn.bookmark.Starred
 	if !target.hasExactCSVTime && syn.hasExactCSVTime && syn.bookmark.SavedAt > 0 {
 		target.bookmark.SavedAt = syn.bookmark.SavedAt
 		target.hasExactCSVTime = true
@@ -441,7 +624,7 @@ func mergeHighlights(existing, incoming []store.Highlight) []store.Highlight {
 				dup = true
 				break
 			}
-			if h.ID == 0 && e.ID == 0 && e.Position == h.Position && e.Text == h.Text && e.Note == h.Note && e.Time == h.Time {
+			if h.ID == 0 && e.ID == 0 && e.Position == h.Position && e.Text == h.Text && e.Note == h.Note {
 				dup = true
 				break
 			}
@@ -453,23 +636,75 @@ func mergeHighlights(existing, incoming []store.Highlight) []store.Highlight {
 	return out
 }
 
+func prepareMetadata(st *store.Store, rec migratedRecord, overwrite bool) (existingMeta []byte, exists bool, candidate store.Bookmark, candidateData []byte, err error) {
+	metaPath, err := st.MetadataPath(rec.bookmark.ID)
+	if err != nil {
+		return nil, false, store.Bookmark{}, nil, err
+	}
+	existingMeta, err = os.ReadFile(metaPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, store.Bookmark{}, nil, err
+		}
+		candidate = rec.bookmark.Normalized()
+		candidateData, err = store.MarshalBookmark(candidate)
+		return nil, false, candidate, candidateData, err
+	}
+	if err := checkExistingSchemaVersion(metaPath, existingMeta); err != nil {
+		return nil, true, store.Bookmark{}, nil, err
+	}
+	if overwrite && !rec.mergedIntoDest {
+		var existingBM store.Bookmark
+		if err := json.Unmarshal(existingMeta, &existingBM); err != nil {
+			return nil, true, store.Bookmark{}, nil, fmt.Errorf("parse existing bookmark %s: %w", metaPath, err)
+		}
+		candidate = mergeBookmarkIntoExisting(existingBM, rec.bookmark, rec.hasExactCSVTime)
+	} else {
+		candidate = rec.bookmark.Normalized()
+	}
+	candidateData, err = store.MarshalBookmark(candidate)
+	return existingMeta, true, candidate, candidateData, err
+}
+
 func writeRecord(st *store.Store, rec migratedRecord, overwrite bool, logOut io.Writer, rep *report) error {
-	status, err := st.WriteMetadataPreserveExisting(rec.bookmark, overwrite)
+	existingMeta, exists, candidate, candidateData, err := prepareMetadata(st, rec, overwrite)
 	if err != nil {
 		return err
 	}
-	switch status {
-	case store.StatusWritten:
-		rep.MetadataWritten++
-	case store.StatusUnchanged:
+	if !exists {
+		status, err := st.WriteMetadataPreserveExisting(candidate, false)
+		if err != nil {
+			return err
+		}
+		switch status {
+		case store.StatusWritten:
+			rep.MetadataWritten++
+		case store.StatusUnchanged:
+			rep.MetadataUnchanged++
+		}
+	} else if bytes.Equal(existingMeta, candidateData) {
 		rep.MetadataUnchanged++
-	case store.StatusConflict:
+	} else if !overwrite && !rec.mergedIntoDest {
 		rep.Conflicts++
 		fmt.Fprintf(logOut, "conflict: metadata differs for bookmark %s\n", rec.bookmark.ID)
+	} else {
+		status, err := st.WriteMetadataPreserveExisting(candidate, true)
+		if err != nil {
+			return err
+		}
+		switch status {
+		case store.StatusWritten:
+			rep.MetadataWritten++
+		case store.StatusUnchanged:
+			rep.MetadataUnchanged++
+		case store.StatusConflict:
+			rep.Conflicts++
+			fmt.Fprintf(logOut, "conflict: metadata differs for bookmark %s\n", rec.bookmark.ID)
+		}
 	}
 
 	if len(rec.html) > 0 {
-		status, err = st.WriteHTMLPreserveExisting(rec.bookmark.ID, rec.html, overwrite)
+		status, err := st.WriteHTMLPreserveExisting(rec.bookmark.ID, rec.html, overwrite)
 		if err != nil {
 			return err
 		}
@@ -487,32 +722,19 @@ func writeRecord(st *store.Store, rec migratedRecord, overwrite bool, logOut io.
 }
 
 func dryRunWriteRecord(st *store.Store, rec migratedRecord, overwrite bool, logOut io.Writer, rep *report) error {
-	metaPath, err := st.MetadataPath(rec.bookmark.ID)
+	existingMeta, exists, _, candidateData, err := prepareMetadata(st, rec, overwrite)
 	if err != nil {
 		return err
 	}
-	metaData, err := store.MarshalBookmark(rec.bookmark)
-	if err != nil {
-		return err
-	}
-	existingMeta, err := os.ReadFile(metaPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	if !exists {
 		rep.MetadataWritten++
+	} else if bytes.Equal(existingMeta, candidateData) {
+		rep.MetadataUnchanged++
+	} else if !overwrite && !rec.mergedIntoDest {
+		rep.Conflicts++
+		fmt.Fprintf(logOut, "conflict: metadata differs for bookmark %s\n", rec.bookmark.ID)
 	} else {
-		if err := checkExistingSchemaVersion(metaPath, existingMeta); err != nil {
-			return err
-		}
-		if bytes.Equal(existingMeta, metaData) {
-			rep.MetadataUnchanged++
-		} else if !overwrite {
-			rep.Conflicts++
-			fmt.Fprintf(logOut, "conflict: metadata differs for bookmark %s\n", rec.bookmark.ID)
-		} else {
-			rep.MetadataWritten++
-		}
+		rep.MetadataWritten++
 	}
 
 	if len(rec.html) > 0 {
