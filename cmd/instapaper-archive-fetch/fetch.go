@@ -33,9 +33,10 @@ type fetchReport struct {
 }
 
 type pendingBookmark struct {
-	bookmark        store.Bookmark
-	fromAPI         bool
-	hasExactCSVTime bool
+	bookmark           store.Bookmark
+	fromAPI            bool
+	hasExactCSVTime    bool
+	storedSyntheticIDs []string
 }
 
 // callWithPanicRecovery catches panics from the pinned instapaper-go-client,
@@ -55,6 +56,49 @@ func isPermanentNoTextError(err error) bool {
 		return false
 	}
 	return apiErr.ErrorCode == instapaper.ErrTextGen || apiErr.ErrorCode == instapaper.ErrDomainNotSupported
+}
+
+func isInvalidBookmarkIDError(err error) bool {
+	var apiErr *instapaper.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.ErrorCode == instapaper.ErrInvalidBookmarkID
+}
+
+func appendUnique(dst []string, val string) []string {
+	for _, existing := range dst {
+		if existing == val {
+			return dst
+		}
+	}
+	return append(dst, val)
+}
+
+func mergeHighlights(base, extra []store.Highlight) []store.Highlight {
+	if len(extra) == 0 {
+		return base
+	}
+	if len(base) == 0 {
+		return append([]store.Highlight(nil), extra...)
+	}
+	out := append([]store.Highlight(nil), base...)
+	seen := make(map[int]bool, len(out))
+	for _, h := range out {
+		if h.ID != 0 {
+			seen[h.ID] = true
+		}
+	}
+	for _, h := range extra {
+		if h.ID != 0 && seen[h.ID] {
+			continue
+		}
+		if h.ID != 0 {
+			seen[h.ID] = true
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 func abs64(v int64) int64 {
@@ -239,11 +283,14 @@ func fetchArchive(client instapaper.Client, opts fetchOptions) (fetchReport, err
 			// merge it into the canonical numeric entry and remove the duplicate.
 			var candidatePrevIDs []string
 			if prevID := urlIndex[bm.URL]; prevID != "" && prevID != id {
-				candidatePrevIDs = append(candidatePrevIDs, prevID)
+				candidatePrevIDs = appendUnique(candidatePrevIDs, prevID)
 			}
 			if hashID := store.URLHashID(bm.URL); hashID != id {
-				if len(candidatePrevIDs) == 0 || candidatePrevIDs[0] != hashID {
-					candidatePrevIDs = append(candidatePrevIDs, hashID)
+				candidatePrevIDs = appendUnique(candidatePrevIDs, hashID)
+			}
+			if bm.ID > 0 {
+				for _, prevID := range candidatePrevIDs {
+					entry.storedSyntheticIDs = appendUnique(entry.storedSyntheticIDs, prevID)
 				}
 			}
 			for _, prevID := range candidatePrevIDs {
@@ -353,9 +400,35 @@ func processBookmark(
 		}
 	}
 
+	var fallbackHighlights []store.Highlight
 	if hasExisting {
+		fallbackHighlights = existing.Highlights
 		if entry.bookmark.Selection == "" {
 			entry.bookmark.Selection = existing.Selection
+		}
+		if strings.TrimSpace(entry.bookmark.Title) == "" && existing.Title != "" {
+			entry.bookmark.Title = existing.Title
+		}
+		if len(entry.bookmark.Folders) == 0 {
+			entry.bookmark.Folders = append([]store.Folder(nil), existing.Folders...)
+		} else if !entry.fromAPI {
+			slugByTitle := make(map[string]string, len(existing.Folders))
+			for _, f := range existing.Folders {
+				titleKey := strings.ToLower(strings.TrimSpace(f.Title))
+				slug := strings.TrimSpace(f.Slug)
+				if titleKey != "" && slug != "" {
+					if _, ok := slugByTitle[titleKey]; !ok {
+						slugByTitle[titleKey] = slug
+					}
+				}
+			}
+			for i, f := range entry.bookmark.Folders {
+				if strings.TrimSpace(f.Slug) == "" {
+					if slug, ok := slugByTitle[strings.ToLower(strings.TrimSpace(f.Title))]; ok {
+						entry.bookmark.Folders[i].Slug = slug
+					}
+				}
+			}
 		}
 		if !entry.fromAPI && existing.BookmarkID > 0 {
 			entry.bookmark.BookmarkID = existing.BookmarkID
@@ -372,28 +445,80 @@ func processBookmark(
 		}
 	}
 
-	if entry.bookmark.BookmarkID > 0 {
-		hasHTML, err := st.HasHTML(id)
-		if err != nil {
-			return delta, fmt.Errorf("checking HTML for bookmark %s: %w", id, err)
+	var cleanupSyntheticIDs []string
+	migratedHTML := false
+	for _, synID := range entry.storedSyntheticIDs {
+		synMeta, synErr := st.ReadMetadata(synID)
+		if synErr != nil {
+			if errors.Is(synErr, os.ErrNotExist) {
+				continue
+			}
+			return delta, fmt.Errorf("reading synthetic metadata %s for bookmark %s: %w", synID, id, synErr)
 		}
-		if hasHTML {
-			delta.HTMLSkipped++
-		} else {
-			fullText, err := callWithPanicRecovery(func() (string, error) {
-				return bookmarkService.GetText(entry.bookmark.BookmarkID)
-			})
+		if synMeta.BookmarkID != 0 {
+			continue
+		}
+
+		if entry.bookmark.Selection == "" && synMeta.Selection != "" {
+			entry.bookmark.Selection = synMeta.Selection
+		}
+		if strings.TrimSpace(entry.bookmark.Title) == "" && synMeta.Title != "" {
+			entry.bookmark.Title = synMeta.Title
+		}
+		if !entry.hasExactCSVTime && synMeta.SavedAt > 0 && (entry.bookmark.SavedAt == 0 || abs64(entry.bookmark.SavedAt-synMeta.SavedAt) <= 300) {
+			entry.bookmark.SavedAt = synMeta.SavedAt
+		}
+		if len(entry.bookmark.Folders) == 0 {
+			entry.bookmark.Folders = append([]store.Folder(nil), synMeta.Folders...)
+		} else if len(synMeta.Folders) > 0 {
+			entry.bookmark.Folders = append(append([]store.Folder(nil), entry.bookmark.Folders...), synMeta.Folders...)
+		}
+		entry.bookmark.Starred = entry.bookmark.Starred || synMeta.Starred
+		fallbackHighlights = mergeHighlights(fallbackHighlights, synMeta.Highlights)
+
+		synHTML, hasSynHTML, htmlErr := st.ReadHTML(synID)
+		if htmlErr != nil {
+			return delta, fmt.Errorf("reading synthetic HTML %s for bookmark %s: %w", synID, id, htmlErr)
+		}
+		if hasSynHTML {
+			status, writeErr := st.WriteHTMLOnce(id, synHTML)
+			if writeErr != nil {
+				return delta, fmt.Errorf("copying synthetic HTML %s to bookmark %s: %w", synID, id, writeErr)
+			}
+			if status == store.StatusWritten {
+				delta.HTMLWritten++
+				migratedHTML = true
+			}
+		}
+
+		cleanupSyntheticIDs = append(cleanupSyntheticIDs, synID)
+		logger.Printf("[%s] merged synthetic record %s", id, synID)
+	}
+
+	if entry.bookmark.BookmarkID > 0 {
+		if !migratedHTML {
+			hasHTML, err := st.HasHTML(id)
 			if err != nil {
-				logger.Printf("[%s] error fetching text: %v", id, err)
-				if !isPermanentNoTextError(err) {
-					errs = append(errs, fmt.Errorf("fetching text for bookmark %s: %w", id, err))
-				}
+				return delta, fmt.Errorf("checking HTML for bookmark %s: %w", id, err)
+			}
+			if hasHTML {
+				delta.HTMLSkipped++
 			} else {
-				status, writeErr := st.WriteHTMLOnce(id, []byte(fullText))
-				if writeErr != nil {
-					errs = append(errs, fmt.Errorf("writing HTML for bookmark %s: %w", id, writeErr))
-				} else if status == store.StatusWritten {
-					delta.HTMLWritten++
+				fullText, err := callWithPanicRecovery(func() (string, error) {
+					return bookmarkService.GetText(entry.bookmark.BookmarkID)
+				})
+				if err != nil {
+					logger.Printf("[%s] error fetching text: %v", id, err)
+					if !isPermanentNoTextError(err) && !(!entry.fromAPI && isInvalidBookmarkIDError(err)) {
+						errs = append(errs, fmt.Errorf("fetching text for bookmark %s: %w", id, err))
+					}
+				} else {
+					status, writeErr := st.WriteHTMLOnce(id, []byte(fullText))
+					if writeErr != nil {
+						errs = append(errs, fmt.Errorf("writing HTML for bookmark %s: %w", id, writeErr))
+					} else if status == store.StatusWritten {
+						delta.HTMLWritten++
+					}
 				}
 			}
 		}
@@ -403,10 +528,12 @@ func processBookmark(
 		})
 		if err != nil {
 			logger.Printf("[%s] error fetching highlights: %v", id, err)
-			if hasExisting {
-				entry.bookmark.Highlights = existing.Highlights
+			if len(fallbackHighlights) > 0 {
+				entry.bookmark.Highlights = fallbackHighlights
 			}
-			errs = append(errs, fmt.Errorf("fetching highlights for bookmark %s: %w", id, err))
+			if !(!entry.fromAPI && isInvalidBookmarkIDError(err)) {
+				errs = append(errs, fmt.Errorf("fetching highlights for bookmark %s: %w", id, err))
+			}
 		} else {
 			entry.bookmark.Highlights = convertHighlights(highlights)
 		}
@@ -421,6 +548,27 @@ func processBookmark(
 			delta.MetadataWritten++
 		case store.StatusUnchanged:
 			delta.MetadataUnchanged++
+		}
+	}
+
+	if err == nil && len(errs) == 0 && len(cleanupSyntheticIDs) > 0 {
+		for _, synID := range cleanupSyntheticIDs {
+			removedAll := true
+			for _, pathFn := range []func(string) (string, error){st.MetadataPath, st.HTMLPath} {
+				path, pathErr := pathFn(synID)
+				if pathErr != nil {
+					removedAll = false
+					errs = append(errs, fmt.Errorf("resolving synthetic file path for %s: %w", synID, pathErr))
+					continue
+				}
+				if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					removedAll = false
+					errs = append(errs, fmt.Errorf("removing synthetic file %s: %w", path, rmErr))
+				}
+			}
+			if removedAll {
+				logger.Printf("[%s] removed synthetic record %s after merging", id, synID)
+			}
 		}
 	}
 

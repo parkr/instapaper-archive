@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -735,5 +736,365 @@ func TestValidateClientConfig(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestFetchArchive_StarredOnlyPreservesStoredFolders(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	wantFolders := []store.Folder{{Title: "Tech", Slug: "tech"}}
+	if _, err := st.WriteMetadata(store.Bookmark{
+		ID:         "6006",
+		BookmarkID: 6006,
+		URL:        "https://example.com/starred-tech",
+		Title:      "Stored Tech Article",
+		Folders:    wantFolders,
+	}); err != nil {
+		t.Fatalf("WriteMetadata: %v", err)
+	}
+	if _, err := st.WriteHTMLOnce("6006", []byte("<p>Tech HTML</p>")); err != nil {
+		t.Fatalf("WriteHTMLOnce: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/folders/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Folder{{ID: "10", Title: "Tech", Slug: "tech"}})
+	})
+	mux.HandleFunc("/bookmarks/list", func(w http.ResponseWriter, r *http.Request) {
+		var resp instapaper.BookmarkListResponse
+		if r.FormValue("folder_id") == instapaper.FolderIDStarred {
+			resp.Bookmarks = []instapaper.Bookmark{
+				{ID: 6006, URL: "https://example.com/starred-tech", Title: ""},
+			}
+		}
+		writeJSON(t, w, resp)
+	})
+	mux.HandleFunc("/bookmarks/6006/highlights", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Highlight{})
+	})
+
+	client, _ := newTestClient(t, mux)
+	if _, err := fetchArchive(client, fetchOptions{
+		Directory: dir,
+		Workers:   1,
+		LogOut:    io.Discard,
+	}); err != nil {
+		t.Fatalf("fetchArchive failed: %v", err)
+	}
+
+	got, err := st.ReadMetadata("6006")
+	if err != nil {
+		t.Fatalf("ReadMetadata(6006): %v", err)
+	}
+	if !reflect.DeepEqual(got.Folders, wantFolders) {
+		t.Errorf("Folders = %+v, want %+v", got.Folders, wantFolders)
+	}
+	if got.Title != "Stored Tech Article" {
+		t.Errorf("Title = %q, want preserved %q", got.Title, "Stored Tech Article")
+	}
+	if !got.Starred {
+		t.Errorf("Starred = false, want true")
+	}
+}
+
+func TestFetchArchive_CSVBlankFolderAndTitlePreserveExisting(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	wantFolders := []store.Folder{{Title: "Tech", Slug: "tech"}}
+	if _, err := st.WriteMetadata(store.Bookmark{
+		ID:         "7007",
+		BookmarkID: 7007,
+		URL:        "https://example.com/csv-blank",
+		Title:      "Existing Title",
+		Folders:    wantFolders,
+	}); err != nil {
+		t.Fatalf("WriteMetadata: %v", err)
+	}
+	if _, err := st.WriteHTMLOnce("7007", []byte("<p>Body</p>")); err != nil {
+		t.Fatalf("WriteHTMLOnce: %v", err)
+	}
+
+	csvPath := writeCSVFile(t, strings.Join([]string{
+		"URL,Title,Selection,Folder,Timestamp",
+		"https://example.com/csv-blank,   ,,   ,1700000001",
+	}, "\n")+"\n")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/folders/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Folder{})
+	})
+	mux.HandleFunc("/bookmarks/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, instapaper.BookmarkListResponse{})
+	})
+	mux.HandleFunc("/bookmarks/7007/highlights", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Highlight{})
+	})
+
+	client, _ := newTestClient(t, mux)
+	if _, err := fetchArchive(client, fetchOptions{
+		Directory:     dir,
+		ExportCSVFile: csvPath,
+		Workers:       1,
+		LogOut:        io.Discard,
+	}); err != nil {
+		t.Fatalf("fetchArchive failed: %v", err)
+	}
+
+	got, err := st.ReadMetadata("7007")
+	if err != nil {
+		t.Fatalf("ReadMetadata(7007): %v", err)
+	}
+	if !reflect.DeepEqual(got.Folders, wantFolders) {
+		t.Errorf("Folders = %+v, want %+v", got.Folders, wantFolders)
+	}
+	if got.Title != "Existing Title" {
+		t.Errorf("Title = %q, want preserved %q", got.Title, "Existing Title")
+	}
+}
+
+func TestFetchArchive_CSVFolderPreservesExistingSlug(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	wantFolders := []store.Folder{{Title: "Tech", Slug: "tech"}}
+	if _, err := st.WriteMetadata(store.Bookmark{
+		ID:         "8008",
+		BookmarkID: 8008,
+		URL:        "https://example.com/csv-slug",
+		Title:      "Existing",
+		Folders:    wantFolders,
+	}); err != nil {
+		t.Fatalf("WriteMetadata: %v", err)
+	}
+	if _, err := st.WriteHTMLOnce("8008", []byte("<p>Body</p>")); err != nil {
+		t.Fatalf("WriteHTMLOnce: %v", err)
+	}
+
+	csvPath := writeCSVFile(t, strings.Join([]string{
+		"URL,Title,Selection,Folder,Timestamp",
+		"https://example.com/csv-slug,Existing,,Tech,1700000001",
+	}, "\n")+"\n")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/folders/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Folder{})
+	})
+	mux.HandleFunc("/bookmarks/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, instapaper.BookmarkListResponse{})
+	})
+	mux.HandleFunc("/bookmarks/8008/highlights", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Highlight{})
+	})
+
+	client, _ := newTestClient(t, mux)
+	if _, err := fetchArchive(client, fetchOptions{
+		Directory:     dir,
+		ExportCSVFile: csvPath,
+		Workers:       1,
+		LogOut:        io.Discard,
+	}); err != nil {
+		t.Fatalf("fetchArchive failed: %v", err)
+	}
+
+	got, err := st.ReadMetadata("8008")
+	if err != nil {
+		t.Fatalf("ReadMetadata(8008): %v", err)
+	}
+	if !reflect.DeepEqual(got.Folders, wantFolders) {
+		t.Errorf("Folders = %+v, want %+v", got.Folders, wantFolders)
+	}
+}
+
+func TestFetchArchive_MergesStoredSyntheticRecordIntoNumericID(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	const targetURL = "https://example.com/migrated"
+	synID := store.URLHashID(targetURL)
+	if _, err := st.WriteMetadata(store.Bookmark{
+		ID:        synID,
+		URL:       targetURL,
+		Title:     "Synthetic Title",
+		Selection: "MY NOTE",
+		SavedAt:   1700000001,
+		Folders:   []store.Folder{{Title: "Longreads"}},
+		Starred:   true,
+	}); err != nil {
+		t.Fatalf("WriteMetadata(synthetic): %v", err)
+	}
+	const wantHTML = "<p>Migrated HTML from synthetic record</p>"
+	if _, err := st.WriteHTMLOnce(synID, []byte(wantHTML)); err != nil {
+		t.Fatalf("WriteHTMLOnce(synthetic): %v", err)
+	}
+
+	var getTextHits atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/folders/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Folder{})
+	})
+	mux.HandleFunc("/bookmarks/list", func(w http.ResponseWriter, r *http.Request) {
+		var resp instapaper.BookmarkListResponse
+		if r.FormValue("folder_id") == instapaper.FolderIDUnread {
+			resp.Bookmarks = []instapaper.Bookmark{
+				{
+					ID:    9,
+					Hash:  "h9",
+					URL:   targetURL,
+					Title: "API Title",
+					Time:  1700000064, // lossy float32-rounded time within 300s of 1700000001
+				},
+			}
+		}
+		writeJSON(t, w, resp)
+	})
+	mux.HandleFunc("/bookmarks/get_text", func(w http.ResponseWriter, r *http.Request) {
+		getTextHits.Add(1)
+		http.Error(w, "get_text should not be called", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/bookmarks/9/highlights", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Highlight{})
+	})
+
+	var logBuf bytes.Buffer
+	client, _ := newTestClient(t, mux)
+	report, err := fetchArchive(client, fetchOptions{
+		Directory: dir,
+		Workers:   1,
+		LogOut:    &logBuf,
+	})
+	if err != nil {
+		t.Fatalf("fetchArchive failed: %v", err)
+	}
+	if getTextHits.Load() != 0 {
+		t.Fatalf("/bookmarks/get_text hit count = %d, want 0", getTextHits.Load())
+	}
+	if report.HTMLWritten != 1 || report.HTMLSkipped != 0 {
+		t.Fatalf("unexpected HTML counts in report: %+v", report)
+	}
+
+	got, err := st.ReadMetadata("9")
+	if err != nil {
+		t.Fatalf("ReadMetadata(9): %v", err)
+	}
+	if got.Selection != "MY NOTE" {
+		t.Errorf("Selection = %q, want %q", got.Selection, "MY NOTE")
+	}
+	if got.SavedAt != 1700000001 {
+		t.Errorf("SavedAt = %d, want exact %d", got.SavedAt, 1700000001)
+	}
+	if !got.Starred {
+		t.Errorf("Starred = false, want true")
+	}
+	hasLongreads := false
+	for _, f := range got.Folders {
+		if f.Title == "Longreads" {
+			hasLongreads = true
+			break
+		}
+	}
+	if !hasLongreads {
+		t.Errorf("Folders = %+v, want to contain Longreads", got.Folders)
+	}
+
+	html, ok, err := st.ReadHTML("9")
+	if err != nil || !ok {
+		t.Fatalf("ReadHTML(9) = (%q, %v, %v), want present HTML", string(html), ok, err)
+	}
+	if string(html) != wantHTML {
+		t.Errorf("HTML = %q, want %q", string(html), wantHTML)
+	}
+
+	synMetaPath, _ := st.MetadataPath(synID)
+	synHTMLPath, _ := st.HTMLPath(synID)
+	if _, err := os.Stat(synMetaPath); !os.IsNotExist(err) {
+		t.Errorf("expected %s to be removed, stat err=%v", synMetaPath, err)
+	}
+	if _, err := os.Stat(synHTMLPath); !os.IsNotExist(err) {
+		t.Errorf("expected %s to be removed, stat err=%v", synHTMLPath, err)
+	}
+
+	listed, err := st.List()
+	if err != nil {
+		t.Fatalf("st.List(): %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != "9" {
+		t.Fatalf("st.List() = %+v, want only ID 9", listed)
+	}
+	if !strings.Contains(logBuf.String(), synID) {
+		t.Errorf("expected log output to mention synthetic ID %s, got: %s", synID, logBuf.String())
+	}
+}
+
+func TestFetchArchive_CSVOnlyInvalidBookmarkIDIgnored(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	wantHighlights := []store.Highlight{
+		{ID: 42, Text: "Kept highlight", Position: 2},
+	}
+	wantFolders := []store.Folder{{Title: "Tech", Slug: "tech"}}
+	if _, err := st.WriteMetadata(store.Bookmark{
+		ID:         "9009",
+		BookmarkID: 9009,
+		URL:        "https://example.com/deleted",
+		Title:      "Deleted Article",
+		Folders:    wantFolders,
+		Highlights: wantHighlights,
+	}); err != nil {
+		t.Fatalf("WriteMetadata: %v", err)
+	}
+
+	csvPath := writeCSVFile(t, strings.Join([]string{
+		"URL,Title,Selection,Folder,Timestamp",
+		"https://example.com/deleted,Deleted Article,,Tech,1700000001",
+	}, "\n")+"\n")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/folders/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []instapaper.Folder{})
+	})
+	mux.HandleFunc("/bookmarks/list", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, instapaper.BookmarkListResponse{})
+	})
+	mux.HandleFunc("/bookmarks/get_text", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, `[{"type":"error","error_code":%d,"message":"invalid bookmark_id"}]`, instapaper.ErrInvalidBookmarkID)
+	})
+	mux.HandleFunc("/bookmarks/9009/highlights", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, `[{"type":"error","error_code":%d,"message":"invalid bookmark_id"}]`, instapaper.ErrInvalidBookmarkID)
+	})
+
+	client, _ := newTestClient(t, mux)
+	for run := 1; run <= 2; run++ {
+		if _, err := fetchArchive(client, fetchOptions{
+			Directory:     dir,
+			ExportCSVFile: csvPath,
+			Workers:       1,
+			LogOut:        io.Discard,
+		}); err != nil {
+			t.Fatalf("run %d: expected nil error for 1241 on CSV-only bookmark, got: %v", run, err)
+		}
+
+		got, err := st.ReadMetadata("9009")
+		if err != nil {
+			t.Fatalf("run %d: ReadMetadata(9009): %v", run, err)
+		}
+		if got.BookmarkID != 9009 {
+			t.Errorf("run %d: BookmarkID = %d, want 9009", run, got.BookmarkID)
+		}
+		if got.Title != "Deleted Article" {
+			t.Errorf("run %d: Title = %q, want %q", run, got.Title, "Deleted Article")
+		}
+		if !reflect.DeepEqual(got.Folders, wantFolders) {
+			t.Errorf("run %d: Folders = %+v, want %+v", run, got.Folders, wantFolders)
+		}
+		if !reflect.DeepEqual(got.Highlights, wantHighlights) {
+			t.Errorf("run %d: Highlights = %+v, want %+v", run, got.Highlights, wantHighlights)
+		}
 	}
 }
