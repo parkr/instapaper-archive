@@ -176,7 +176,7 @@ func main() {
 	var exportCSVFileName string
 	flag.StringVar(&exportCSVFileName, "export-csv-file", "instapaper-export.csv", "The path to the instapaper export CSV")
 	var numWorkers int
-	flag.IntVar(&numWorkers, "workers", 10, "Number of workers")
+	flag.IntVar(&numWorkers, "workers", runtime.NumCPU(), "Number of workers")
 	var outputFormat string
 	flag.StringVar(&outputFormat, "format", "jekyll", "Archive format")
 	flag.Parse()
@@ -205,7 +205,10 @@ func main() {
 		log.Fatalf("unsupported output format: %q", outputFormat)
 	}
 
-	queue := NewJobQueue(runtime.NumCPU())
+	if numWorkers < 1 {
+		fatal("-workers must be at least 1, got %d", numWorkers)
+	}
+	queue := NewJobQueue(numWorkers)
 	queue.Start()
 	err = runArchive(queue, func() error {
 		return createInstapaperArchive(*apiClient, directory, exportCSVFileName, outputWriter, queue)

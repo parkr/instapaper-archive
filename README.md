@@ -19,7 +19,7 @@ Usage of ./instapaper-archive:
   -password-file string
     	The file containing the password (defaults to stdin) (default "-")
   -workers int
-    	Number of workers (default 10)
+    	Number of workers (default number of CPUs)
 ```
 
 ## Installing
