@@ -1,4 +1,4 @@
-module github.com/parkr/instapaper-archive
+module github.com/parkr/instapaper-archive/v2
 
 go 1.27
 

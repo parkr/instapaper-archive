@@ -25,7 +25,7 @@ Usage of ./instapaper-archive:
 ## Installing
 
 ```text
-go install github.com/parkr/instapaper-archive@latest
+go install github.com/parkr/instapaper-archive/v2@latest
 ```
 
 ## Running
