@@ -12,9 +12,18 @@ Install all commands with Go:
 go install github.com/parkr/instapaper-archive/v2/...@latest
 ```
 
-Or download precompiled binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`)
-from the [GitHub Releases](https://github.com/parkr/instapaper-archive/releases)
-page.
+Or download individual precompiled binaries (`<cmd>-<os>-<arch>` for
+`linux/amd64`, `linux/arm64`, and `darwin/arm64`, plus `SHA256SUMS`) from the
+[GitHub Releases](https://github.com/parkr/instapaper-archive/releases) page,
+verify the checksum, and mark the binary executable:
+
+```text
+curl -fsSLO https://github.com/parkr/instapaper-archive/releases/latest/download/instapaper-archive-fetch-linux-amd64
+curl -fsSLO https://github.com/parkr/instapaper-archive/releases/latest/download/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+chmod +x instapaper-archive-fetch-linux-amd64
+mv instapaper-archive-fetch-linux-amd64 /usr/local/bin/instapaper-archive-fetch
+```
 
 ## Recommended Workflow (v2 Canonical Store)
 
@@ -27,26 +36,32 @@ export INSTAPAPER_CLIENT_ID=...
 export INSTAPAPER_CLIENT_SECRET=...
 ```
 
-2. Fetch bookmarks, metadata, highlights, and full text into the canonical store
-   (optionally merging an Instapaper CSV export):
+2. Fetch bookmarks, metadata, highlights, and full text into the canonical store.
+   Instapaper's API returns at most **500 bookmarks per folder** (without
+   pagination), so without `-export-csv-file` any older bookmarks beyond that
+   limit will not be archived. For a first run (and whenever archiving older
+   bookmarks), download your CSV export from `https://www.instapaper.com/user`
+   and pass it via `-export-csv-file`:
 
 ```text
 cat instapaper-password | instapaper-archive-fetch -email=instapaper-email -export-csv-file=instapaper-export.csv -directory=archive
 ```
 
 3. Render a Jekyll or Hugo site offline from the store (add `-by-year` to group
-   posts into `YYYY/` subdirectories):
+   posts into `YYYY/` subdirectories). Use a separate output directory per
+   format — each directory holds one format at a time:
 
 ```text
-instapaper-archive-render -from=archive -to=site -format=jekyll
-instapaper-archive-render -from=archive -to=site -format=hugo -by-year
+instapaper-archive-render -from=archive -to=jekyll-site -format=jekyll
+instapaper-archive-render -from=archive -to=hugo-site -format=hugo -by-year
 ```
 
 Re-running `instapaper-archive-fetch` skips `get_text` for bookmarks that already
 have `<id>.html`, refreshes mutable metadata and highlights, and never overwrites
 newer `schema_version` records. Re-running `instapaper-archive-render` updates
-changed files and cleans up stale generated posts/mirrors (without touching
-hand-written files).
+changed files and removes stale generated files recorded in that directory's
+manifest (so rendering a different format into the same directory replaces the
+previous format's generated files while leaving hand-written files untouched).
 
 ## Migrating an Existing v1 Archive
 

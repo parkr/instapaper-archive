@@ -28,9 +28,7 @@ jobs:
       - name: Verify
         run: go vet ./... && go test -race ./...
 
-      - name: Build release archives
-        env:
-          TAG: ${{ github.ref_name }}
+      - name: Build release binaries
         run: |
           set -euo pipefail
           rm -rf dist
@@ -39,7 +37,6 @@ jobs:
           for target in linux/amd64 linux/arm64 darwin/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
-            stage="$(mktemp -d)"
             for entry in \
               "instapaper-archive:." \
               "instapaper-archive-fetch:./cmd/instapaper-archive-fetch" \
@@ -48,18 +45,12 @@ jobs:
               bin="${entry%%:*}"
               pkg="${entry#*:}"
               CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-                go build -trimpath -ldflags="-s -w" -o "$stage/$bin" "$pkg"
-              chmod 0755 "$stage/$bin"
+                go build -trimpath -ldflags="-s -w" -o "dist/${bin}-${GOOS}-${GOARCH}" "$pkg"
+              chmod 0755 "dist/${bin}-${GOOS}-${GOARCH}"
             done
-            tar -C "$stage" -czf "dist/instapaper-archive-${TAG}-${GOOS}-${GOARCH}.tar.gz" \
-              instapaper-archive \
-              instapaper-archive-fetch \
-              instapaper-archive-render \
-              instapaper-archive-migrate-v1
-            rm -rf "$stage"
           done
 
-          (cd dist && sha256sum *.tar.gz > checksums.txt)
+          (cd dist && LC_ALL=C sha256sum instapaper-archive-* > SHA256SUMS)
           ls -la dist
 
       - name: Upload assets to GitHub Release
