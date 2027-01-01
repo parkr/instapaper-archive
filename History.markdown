@@ -1,3 +1,12 @@
+## v2.1.0 / 2027-01-01
+
+### Enhancements
+
+- Add instapaper-archive-migrate-v1 command for offline v1-to-v2 migration (#123)
+- Add instapaper-archive-fetch command writing to canonical v2 store (#124)
+- Add internal/render (Jekyll and Hugo) and instapaper-archive-render command (#125)
+- Package and document all v2 commands in Dockerfile, Makefile, release workflow, and README, and switch GitHub Release assets from tarballs to individual `<cmd>-<os>-<arch>` binaries with `SHA256SUMS` (#126)
+
 ## v2.0.0 / 2026-12-31
 
 ### Breaking Changes
