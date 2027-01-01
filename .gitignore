@@ -2,4 +2,8 @@ archive
 .env
 instapaper-export.csv
 instapaper-archive
+/instapaper-archive-fetch
+/instapaper-archive-render
+/instapaper-archive-migrate-v1
+/dist/
 tmp/

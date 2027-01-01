@@ -8,7 +8,7 @@ fmt:
 	go fmt $(PKG)/...
 
 build:
-	go build $(PKG)
+	go build $(PKG)/...
 
 test:
 	go test $(PKG)/...
@@ -18,6 +18,9 @@ docker-build:
 
 docker-test: docker-build
 	docker run --rm $(TAG) -h
+	docker run --rm --entrypoint instapaper-archive-fetch $(TAG) -h
+	docker run --rm --entrypoint instapaper-archive-render $(TAG) -h
+	docker run --rm --entrypoint instapaper-archive-migrate-v1 $(TAG) -h
 
 docker-release: docker-build
 	docker push $(TAG)

@@ -40,10 +40,22 @@ jobs:
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
             stage="$(mktemp -d)"
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-              go build -trimpath -ldflags="-s -w" -o "$stage/instapaper-archive" .
-            chmod 0755 "$stage/instapaper-archive"
-            tar -C "$stage" -czf "dist/instapaper-archive-${TAG}-${GOOS}-${GOARCH}.tar.gz" instapaper-archive
+            for entry in \
+              "instapaper-archive:." \
+              "instapaper-archive-fetch:./cmd/instapaper-archive-fetch" \
+              "instapaper-archive-render:./cmd/instapaper-archive-render" \
+              "instapaper-archive-migrate-v1:./cmd/instapaper-archive-migrate-v1"; do
+              bin="${entry%%:*}"
+              pkg="${entry#*:}"
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags="-s -w" -o "$stage/$bin" "$pkg"
+              chmod 0755 "$stage/$bin"
+            done
+            tar -C "$stage" -czf "dist/instapaper-archive-${TAG}-${GOOS}-${GOARCH}.tar.gz" \
+              instapaper-archive \
+              instapaper-archive-fetch \
+              instapaper-archive-render \
+              instapaper-archive-migrate-v1
             rm -rf "$stage"
           done
 

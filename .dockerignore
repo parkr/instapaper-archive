@@ -1,2 +1,6 @@
 .git
-instapaper-archive
+/instapaper-archive
+/instapaper-archive-fetch
+/instapaper-archive-render
+/instapaper-archive-migrate-v1
+/dist/
